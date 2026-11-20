@@ -100,7 +100,8 @@ use crate::{
         check_position_reconciliation, fill_precedes_reconciled_position,
         fill_precedes_snapshot_reconciled_position, generate_external_order_status_events,
         generate_reconciliation_order_events, generate_reconciliation_order_pre_fill_events,
-        generate_reconciliation_order_snapshot_events, preserve_order_amendment,
+        generate_reconciliation_order_snapshot_events, initialize_external_order_price,
+        needs_external_order_price_placeholder, preserve_order_amendment,
         reconcile_fill_report as reconcile_fill,
     },
 };
@@ -991,27 +992,24 @@ impl ExecutionEngine {
     #[expect(clippy::await_holding_refcell_ref)]
     /// Loads persistent state into cache and rebuilds indices.
     ///
+    /// When `manage_own_order_books` is enabled, clears and rebuilds own order books from
+    /// eligible non-closed restored orders.
+    ///
     /// # Errors
     ///
     /// Returns an error if any cache operation fails.
     pub async fn load_cache(&mut self) -> anyhow::Result<()> {
         let ts = SystemTime::now(); // dst-ok: init-time log timing, not on DST state path
 
-        {
-            let mut cache = self.cache.borrow_mut();
-            cache.clear_index();
-            cache.cache_general()?;
-        }
-
-        self.cache.borrow_mut().cache_all().await?;
+        self.cache.borrow_mut().reload().await?;
 
         // Snapshot before iterating: `get_or_init_own_order_book` re-enters `self.cache.borrow_mut()`.
         let own_book_entries: Vec<(InstrumentId, OwnBookOrder)> = {
             let mut cache = self.cache.borrow_mut();
             cache.build_index();
             let _ = cache.check_integrity();
-
             if self.config.manage_own_order_books {
+                cache.clear_own_order_books();
                 cache
                     .orders(None, None, None, None, None)
                     .into_iter()
@@ -1115,7 +1113,7 @@ impl ExecutionEngine {
         if let Some(order) = order {
             self.reconcile_cached_order_status(&order, report, instrument.as_ref(), is_snapshot);
         } else if instrument.is_some() && self.order_report_has_missing_fills(report, None) {
-            let _ = self.accept_external_order_from_status(report);
+            let _ = self.accept_external_order_from_status(report, false);
         } else {
             self.create_external_order(report, instrument.as_ref());
         }
@@ -1205,8 +1203,9 @@ impl ExecutionEngine {
     fn accept_external_order_from_status(
         &mut self,
         report: &OrderStatusReport,
+        has_fills: bool,
     ) -> Option<OrderAny> {
-        let order = self.materialize_external_order_from_status(report)?;
+        let order = self.materialize_external_order_from_status(report, has_fills)?;
         let ts_now = self.clock.borrow().timestamp_ns();
 
         let accepted = OrderAccepted::new(
@@ -1244,7 +1243,7 @@ impl ExecutionEngine {
             return;
         };
 
-        let Some(order) = self.materialize_external_order_from_status(report) else {
+        let Some(order) = self.materialize_external_order_from_status(report, false) else {
             return;
         };
 
@@ -1267,6 +1266,7 @@ impl ExecutionEngine {
     fn materialize_external_order_from_status(
         &mut self,
         report: &OrderStatusReport,
+        has_fills: bool,
     ) -> Option<OrderAny> {
         let strategy_id = self.resolve_external_strategy(&report.instrument_id);
         if self.should_filter_unclaimed_external_order(strategy_id) {
@@ -1297,13 +1297,14 @@ impl ExecutionEngine {
             return None;
         }
 
-        self.materialize_external_order_from_status_with_strategy(report, strategy_id)
+        self.materialize_external_order_from_status_with_strategy(report, strategy_id, has_fills)
     }
 
     fn materialize_external_order_from_status_with_strategy(
         &self,
         report: &OrderStatusReport,
         strategy_id: StrategyId,
+        has_fills: bool,
     ) -> Option<OrderAny> {
         let client_order_id = report
             .client_order_id
@@ -1321,7 +1322,7 @@ impl ExecutionEngine {
             return None;
         };
 
-        let initialized = match OrderInitialized::new_checked(
+        let mut initialized = match OrderInitialized::new_checked(
             trader_id,
             strategy_id,
             report.instrument_id,
@@ -1363,6 +1364,8 @@ impl ExecutionEngine {
                 return None;
             }
         };
+
+        initialize_external_order_price(&mut initialized, report, has_fills);
 
         self.materialize_external_order(
             initialized,
@@ -1751,6 +1754,14 @@ impl ExecutionEngine {
         let instrument = cache.instrument(&report.instrument_id).cloned();
         drop(cache);
 
+        if order.is_none()
+            && needs_external_order_price_placeholder(report)
+            && fills.iter().all(|fill| fill.last_qty.is_zero())
+        {
+            self.create_external_order(report, instrument.as_ref());
+            return;
+        }
+
         let Some(instrument) = instrument else {
             log::debug!(
                 "Cannot reconcile bundled report for venue_order_id={}: instrument {} not found",
@@ -1791,7 +1802,8 @@ impl ExecutionEngine {
                     .unwrap_or(order)
             }
             None => {
-                let Some(order) = self.accept_external_order_from_status(report) else {
+                let Some(order) = self.accept_external_order_from_status(report, !fills.is_empty())
+                else {
                     return;
                 };
 
@@ -3999,6 +4011,7 @@ impl ExecutionEngine {
     ) -> PositionId {
         let position_id = PositionId::new(format!("{}-{}", fill.instrument_id, fill.strategy_id));
         let cache = self.cache.borrow();
+
         if order.is_none_or(|order| !order.is_reduce_only())
             || cache
                 .position_ref(&position_id)
@@ -4887,6 +4900,9 @@ impl ExecutionEngine {
         oms_type: OmsType,
     ) -> anyhow::Result<Vec<PositionEvent>> {
         let position = Position::new_checked(instrument, fill.clone())?;
+        let carry_replay = self.config.carry_replay_events_on_reopen
+            || (oms_type == OmsType::Hedging
+                && prior_position_id.is_some_and(|id| id.is_virtual()));
 
         if let Some(position_id) = prior_position_id {
             let prior_snapshot = {
@@ -4895,7 +4911,17 @@ impl ExecutionEngine {
                     .position(&position_id)
                     .ok_or_else(|| anyhow::anyhow!("position {position_id} is not cached"))?;
 
-                if archive_prior && position.has_replay_trade_id(fill.trade_id) {
+                let duplicate = archive_prior
+                    && if carry_replay {
+                        position.has_replay_trade_id(fill.trade_id)
+                    } else {
+                        // Do not build an index for history that the reopen will discard.
+                        position.replay_events.iter().any(|event| {
+                            matches!(event, PositionReplayEvent::Filled(prior) if prior.trade_id == fill.trade_id)
+                        })
+                    };
+
+                if duplicate {
                     log::warn!(
                         "Ignoring duplicate fill {} for closed position {}; no position reopened (side={:?}, qty={}, px={})",
                         fill.trade_id,
@@ -4924,8 +4950,7 @@ impl ExecutionEngine {
                 &position,
                 oms_type,
                 !is_orderless_leg,
-                self.config.carry_replay_events_on_reopen
-                    || (oms_type == OmsType::Hedging && position_id.is_virtual()),
+                carry_replay,
             )?;
         } else if is_orderless_leg {
             self.cache
@@ -5477,7 +5502,9 @@ mod tests {
         },
         identifiers::{AccountId, ClientOrderId, TradeId, VenueOrderId},
         instruments::{InstrumentAny, stubs::audusd_sim},
-        orders::{builder::OrderTestBuilder, stubs::TestOrderEventStubs},
+        orders::{
+            RECONCILIATION_PRICE_UNKNOWN_TAG, builder::OrderTestBuilder, stubs::TestOrderEventStubs,
+        },
         position::PositionFillVoid,
         types::Price,
     };
@@ -5686,6 +5713,113 @@ mod tests {
     }
 
     #[rstest]
+    #[case(OrderStatus::Canceled)]
+    #[case(OrderStatus::Rejected)]
+    #[case(OrderStatus::Expired)]
+    fn materialize_external_terminal_limit_without_price(#[case] status: OrderStatus) {
+        set_message_bus(Rc::new(RefCell::new(MessageBus::default())));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+
+        let engine = ExecutionEngine::new(
+            Rc::new(RefCell::new(VirtualClock::new())),
+            Rc::clone(&cache),
+            None,
+        );
+
+        let report = OrderStatusReport::new(
+            AccountId::from("SIM-001"),
+            InstrumentId::from("AUD/USD.SIM"),
+            Some(ClientOrderId::from("O-PRICE-UNKNOWN")),
+            VenueOrderId::from("V-PRICE-UNKNOWN"),
+            Some(OrderSide::Buy),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            status,
+            Quantity::from(10),
+            Quantity::zero(0),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        );
+
+        let order = engine
+            .materialize_external_order_from_status_with_strategy(
+                &report,
+                StrategyId::from("EXTERNAL"),
+                false,
+            )
+            .unwrap();
+
+        assert_eq!(order.price(), Some(Price::zero(0)));
+        assert_eq!(order.quantity(), Quantity::from(10));
+        assert_eq!(order.filled_qty(), Quantity::zero(0));
+        assert_eq!(
+            order.tags(),
+            Some([Ustr::from(RECONCILIATION_PRICE_UNKNOWN_TAG)].as_slice())
+        );
+        assert_eq!(report.price, None);
+    }
+
+    #[rstest]
+    #[case(OrderStatus::Canceled)]
+    #[case(OrderStatus::Rejected)]
+    #[case(OrderStatus::Expired)]
+    fn bundled_fills_exclude_external_price_placeholder(#[case] status: OrderStatus) {
+        set_message_bus(Rc::new(RefCell::new(MessageBus::default())));
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+
+        let mut engine = ExecutionEngine::new(
+            Rc::new(RefCell::new(VirtualClock::new())),
+            Rc::clone(&cache),
+            None,
+        );
+
+        let report = OrderStatusReport::new(
+            AccountId::from("SIM-001"),
+            instrument.id(),
+            Some(ClientOrderId::from("O-BUNDLED-PRICE-UNKNOWN")),
+            VenueOrderId::from("V-BUNDLED-PRICE-UNKNOWN"),
+            Some(OrderSide::Buy),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            status,
+            Quantity::from(10),
+            Quantity::zero(0),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        );
+
+        let fill = FillReport::new(
+            report.account_id,
+            instrument.id(),
+            report.venue_order_id,
+            TradeId::from("T-BUNDLED-PRICE-UNKNOWN"),
+            OrderSide::Buy,
+            Quantity::from(1),
+            Price::from("1.5"),
+            Money::zero(instrument.quote_currency()),
+            LiquiditySide::Taker,
+            report.client_order_id,
+            None,
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        );
+
+        engine.reconcile_order_with_fills(&report, &[fill]);
+
+        assert_eq!(cache.borrow().order(&report.client_order_id.unwrap()), None);
+    }
+
+    #[rstest]
     fn materialize_external_order_rejects_venue_id_owned_by_another_order() {
         let cache = Rc::new(RefCell::new(Cache::default()));
         let venue_order_id = VenueOrderId::from("V-SHARED");
@@ -5724,7 +5858,124 @@ mod tests {
     }
 
     #[rstest]
-    fn carry_replay_reopen_transfers_history_allocations() {
+    fn closed_netting_reopen_checks_full_history(
+        #[values(false, true)] carry_replay: bool,
+        #[values(false, true)] void_opening: bool,
+        #[values(None, Some(0), Some(32), Some(64))] duplicate_index: Option<usize>,
+    ) {
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+        let position_id = PositionId::from("P-CLOSED-REPLAY");
+        let opening = position_fill(&instrument, position_id, "O-0", "T-0", OrderSide::Buy, 1, 1);
+        let mut position = Position::new(&instrument, opening.clone());
+
+        for index in 1..64 {
+            let fill = position_fill(
+                &instrument,
+                position_id,
+                &format!("O-{index}"),
+                &format!("T-{index}"),
+                OrderSide::Buy,
+                1,
+                index + 1,
+            );
+            position.try_apply(&fill).unwrap();
+        }
+
+        if void_opening {
+            let void = OrderFillVoidedSpec::builder()
+                .trader_id(opening.trader_id)
+                .strategy_id(opening.strategy_id)
+                .instrument_id(opening.instrument_id)
+                .client_order_id(opening.client_order_id)
+                .venue_order_id(opening.venue_order_id)
+                .account_id(opening.account_id)
+                .trade_id(opening.trade_id)
+                .voided_qty(Quantity::from(1))
+                .order_side(opening.order_side)
+                .order_type(opening.order_type)
+                .last_px(opening.last_px)
+                .currency(opening.currency)
+                .liquidity_side(opening.liquidity_side)
+                .position_id(position_id)
+                .event_id(UUID4::new())
+                .build();
+            position
+                .apply_fill_void(void, Quantity::from(1), None)
+                .unwrap();
+        }
+
+        let closing = position_fill(
+            &instrument,
+            position_id,
+            "O-64",
+            "T-64",
+            OrderSide::Sell,
+            if void_opening { 63 } else { 64 },
+            66,
+        );
+        position.try_apply(&closing).unwrap();
+        assert!(position.is_closed());
+        let history_len = position.replay_events.len();
+        let before = serde_json::to_value(&position).unwrap();
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache
+            .borrow_mut()
+            .add_position_without_order(&position, OmsType::Netting)
+            .unwrap();
+        let config = ExecutionEngineConfig::builder()
+            .carry_replay_events_on_reopen(carry_replay)
+            .build()
+            .unwrap();
+        let engine = ExecutionEngine::new(
+            Rc::new(RefCell::new(VirtualClock::new())),
+            Rc::clone(&cache),
+            Some(config),
+        );
+        let trade_id =
+            duplicate_index.map_or_else(|| "T-NEW".to_string(), |index| format!("T-{index}"));
+        let reopening = position_fill(
+            &instrument,
+            position_id,
+            "O-REOPEN",
+            &trade_id,
+            OrderSide::Buy,
+            1,
+            67,
+        );
+
+        let events = engine
+            .open_position(
+                &instrument,
+                Some(position_id),
+                true,
+                reopening,
+                OmsType::Netting,
+            )
+            .unwrap();
+
+        let cache = cache.borrow();
+        let current = cache.position(&position_id).unwrap();
+
+        if duplicate_index.is_some() {
+            assert!(events.is_empty());
+            assert_eq!(serde_json::to_value(&*current).unwrap(), before);
+        } else {
+            assert_eq!(events.len(), 1);
+            assert_eq!(current.quantity, Quantity::from(1));
+            assert_eq!(
+                current.replay_events.len(),
+                if carry_replay { history_len + 1 } else { 1 }
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::netting(OmsType::Netting, true)]
+    #[case::virtual_hedging(OmsType::Hedging, false)]
+    fn carry_replay_reopen_transfers_history_allocations(
+        #[case] oms_type: OmsType,
+        #[case] carry_replay: bool,
+    ) {
         let instrument = InstrumentAny::CurrencyPair(audusd_sim());
         let position_id = PositionId::from("P-REOPEN-TRANSFER");
         let opening = position_fill(
@@ -5786,7 +6037,7 @@ mod tests {
         let cache = Rc::new(RefCell::new(Cache::default()));
         cache
             .borrow_mut()
-            .add_position_without_order(&position, OmsType::Netting)
+            .add_position_without_order(&position, oms_type)
             .unwrap();
         {
             let mut cached = cache.borrow_mut();
@@ -5807,7 +6058,7 @@ mod tests {
             )
         };
         let config = ExecutionEngineConfig::builder()
-            .carry_replay_events_on_reopen(true)
+            .carry_replay_events_on_reopen(carry_replay)
             .build()
             .unwrap();
         let mut engine = ExecutionEngine::new(
@@ -5816,7 +6067,7 @@ mod tests {
             Some(config),
         );
 
-        let events = engine.handle_position_update(&instrument, reopening, OmsType::Netting);
+        let events = engine.handle_position_update(&instrument, reopening, oms_type);
 
         assert_eq!(events.len(), 1);
         let cache = cache.borrow();

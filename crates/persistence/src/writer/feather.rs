@@ -264,10 +264,7 @@ fn arrow_metadata_row(
     metadata: &HashMap<String, String>,
     fields: &arrow::datatypes::Fields,
 ) -> anyhow::Result<StagedArrowMetadataRow> {
-    let schema_metadata = metadata
-        .iter()
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect::<BTreeMap<_, _>>();
+    let schema_metadata = metadata.iter().collect::<BTreeMap<_, _>>();
 
     let field_metadata = fields
         .iter()
@@ -289,7 +286,7 @@ fn arrow_metadata_row(
         "schema_metadata": schema_metadata,
         "field_metadata": field_metadata,
     }))?;
-    let metadata_id = staged_metadata_id(&canonical_metadata_json(metadata)?);
+    let metadata_id = staged_metadata_id(&serde_json::to_string(&schema_metadata)?);
 
     Ok(StagedArrowMetadataRow {
         metadata_id,
@@ -3235,7 +3232,7 @@ mod tests {
         // A continuation marker followed by a negative metadata length is corrupt, not cut short
         let mut staged = fs::read(&partial).unwrap();
         staged.truncate(staged.len() - 8);
-        staged.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0xF0, 0xFF, 0xFF, 0xFF]);
+        staged.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xf0, 0xff, 0xff, 0xff]);
         fs::write(&partial, &staged).unwrap();
 
         let warnings = recover_with_warnings(temp_dir.path());

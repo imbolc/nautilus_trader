@@ -190,37 +190,41 @@ step.
 
 ### Strategy and cache renames
 
-`QuoteTick`, `TradeTick`, and `register_indicator_for_*_ticks` retain their names:
+`QuoteTick` and `TradeTick` retain their names:
 
-| v1 name                              | v2 name                        |
-| ------------------------------------ | ------------------------------ |
-| `on_quote_tick`                      | `on_quote`                     |
-| `on_trade_tick`                      | `on_trade`                     |
-| `on_order_book`                      | `on_book`                      |
-| `on_order_book_deltas`               | `on_book_deltas`               |
-| `on_order_book_depth`                | `on_book_depth`                |
-| `subscribe_quote_ticks`              | `subscribe_quotes`             |
-| `subscribe_trade_ticks`              | `subscribe_trades`             |
-| `unsubscribe_quote_ticks`            | `unsubscribe_quotes`           |
-| `unsubscribe_trade_ticks`            | `unsubscribe_trades`           |
-| `request_quote_ticks`                | `request_quotes`               |
-| `request_trade_ticks`                | `request_trades`               |
-| `subscribe_order_book_deltas`        | `subscribe_book_deltas`        |
-| `subscribe_order_book_depth`         | `subscribe_book_depth`         |
-| `subscribe_order_book_at_interval`   | `subscribe_book_at_interval`   |
-| `unsubscribe_order_book_deltas`      | `unsubscribe_book_deltas`      |
-| `unsubscribe_order_book_depth`       | `unsubscribe_book_depth`       |
-| `unsubscribe_order_book_at_interval` | `unsubscribe_book_at_interval` |
-| `request_order_book_snapshot`        | `request_book_snapshot`        |
-| `request_order_book_deltas`          | `request_book_deltas`          |
-| `request_order_book_depth`           | `request_book_depth`           |
-| `cache.quote_tick`                   | `cache.quote`                  |
-| `cache.trade_tick`                   | `cache.trade`                  |
-| `cache.quote_ticks`                  | `cache.quotes`                 |
-| `cache.trade_ticks`                  | `cache.trades`                 |
-| `cache.quote_tick_count`             | `cache.quote_count`            |
-| `cache.trade_tick_count`             | `cache.trade_count`            |
-| `CacheConfig.tick_capacity`          | `CacheConfig.data_capacity`    |
+| v1 name                              | v2 name                         |
+| ------------------------------------ | ------------------------------- |
+| `on_quote_tick`                      | `on_quote`                      |
+| `on_trade_tick`                      | `on_trade`                      |
+| `on_order_book`                      | `on_book`                       |
+| `on_order_book_deltas`               | `on_book_deltas`                |
+| `on_order_book_depth`                | `on_book_depth`                 |
+| `subscribe_quote_ticks`              | `subscribe_quotes`              |
+| `subscribe_trade_ticks`              | `subscribe_trades`              |
+| `unsubscribe_quote_ticks`            | `unsubscribe_quotes`            |
+| `unsubscribe_trade_ticks`            | `unsubscribe_trades`            |
+| `request_quote_ticks`                | `request_quotes`                |
+| `request_trade_ticks`                | `request_trades`                |
+| `subscribe_order_book_deltas`        | `subscribe_book_deltas`         |
+| `subscribe_order_book_depth`         | `subscribe_book_depth`          |
+| `subscribe_order_book_at_interval`   | `subscribe_book_at_interval`    |
+| `unsubscribe_order_book_deltas`      | `unsubscribe_book_deltas`       |
+| `unsubscribe_order_book_depth`       | `unsubscribe_book_depth`        |
+| `unsubscribe_order_book_at_interval` | `unsubscribe_book_at_interval`  |
+| `request_order_book_snapshot`        | `request_book_snapshot`         |
+| `request_order_book_deltas`          | `request_book_deltas`           |
+| `request_order_book_depth`           | `request_book_depth`            |
+| `register_indicator_for_quote_ticks` | `register_indicator_for_quotes` |
+| `register_indicator_for_trade_ticks` | `register_indicator_for_trades` |
+| `cache.quote_tick`                   | `cache.quote`                   |
+| `cache.trade_tick`                   | `cache.trade`                   |
+| `cache.quote_ticks`                  | `cache.quotes`                  |
+| `cache.trade_ticks`                  | `cache.trades`                  |
+| `cache.quote_tick_count`             | `cache.quote_count`             |
+| `cache.trade_tick_count`             | `cache.trade_count`             |
+| `cache.has_quote_ticks`              | `cache.has_quotes`              |
+| `cache.has_trade_ticks`              | `cache.has_trades`              |
+| `CacheConfig.tick_capacity`          | `CacheConfig.data_capacity`     |
 
 ### Data subscription lists
 
@@ -628,6 +632,17 @@ outputs instead.
   values. Use `activation_ns` and `expiration_ns` when exact nanosecond precision is required.
 - v2 caches `OptionGreeks` for option fee calculation; this extends v1.
 
+`OptionContract` and `CryptoOption` add optional `underlying_instrument_id`, `exercise_style`, and
+`settlement_type` fields:
+
+- **Rust**: add the fields to struct literals and direct `build_checked` calls; use `None` when unknown.
+- **Defaults**: builders and Python constructors default the fields to `None`.
+- **Legacy data**: missing JSON and Arrow fields load as `None`. Parquet files without the columns remain readable.
+- **Consolidation**: Parquet files with and without these columns cannot be consolidated together.
+  Read the instruments and write them to a separate catalog with the current schema first.
+
+See [option contract metadata](docs/concepts/options.md#option-instrument-types).
+
 High-precision prices and quantities use exact scaled integers. Parse decimal text exactly; do not use v1
 display strings to check compatibility.
 
@@ -900,7 +915,7 @@ See the [Python adapter guide](docs/developer_guide/python_adapters.md) and
 ### Catalog queries and legacy data
 
 `DataBackendSession`, `DataQueryResult`, and `ParquetDataCatalog.backend_session()` are removed. Query a
-catalog with `ParquetDataCatalog.query(...)` or a typed method such as `query_quote_ticks(...)`, which return
+catalog with `ParquetDataCatalog.query(...)` or a typed method such as `query_quotes(...)`, which return
 typed Python objects, or stream Arrow data with `query_data_arrow_stream(...)`.
 
 The v2 Python catalog API and Arrow schemas differ from v1. Migrate recognized legacy files before querying
@@ -1161,6 +1176,14 @@ is unchanged.
 Postgres-backed deployments must run `nautilus database init` before starting a v2 node. The `order.avg_px`
 and `order.slippage` columns move from `double precision` to `NUMERIC`, and the node fails at connect time
 while the old column types remain.
+
+The initialization also adds nullable `instrument.underlying_instrument_id`, `instrument.exercise_style`,
+`instrument.settlement_type`, and `instrument.tick_scheme` columns:
+
+- Existing rows keep `NULL`, which loads as `None`.
+- Cache startup rejects schemas missing any of these columns.
+
+Register custom tick schemes before loading cached option spreads.
 
 Existing databases whose `AGGRESSOR_SIDE` enum still contains `BUYER` and `SELLER` also need this one-time
 migration before ingesting v2 data:

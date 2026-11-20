@@ -46,7 +46,10 @@ fn test_continuous_future_request_serves_segments_from_catalog(
     );
 
     let catalog_dir = CatalogTempDir::new("continuous-future-segments");
-    let catalog = ParquetDataCatalog::new(catalog_dir.path(), None, None, None, None);
+    let catalog = ParquetDataCatalog::builder()
+        .uri(catalog_dir.path())
+        .build()
+        .unwrap();
     let esh_bar_type = BarType::from("ESH24.GLBX-1-MINUTE-LAST-EXTERNAL");
     let esm_bar_type = BarType::from("ESM24.GLBX-1-MINUTE-LAST-EXTERNAL");
 
@@ -519,7 +522,10 @@ fn test_catalog_start_ns_prefill_custom_data_without_identifier_merges_catalog_i
     let recorder = register_recording_client(&mut data_engine, clock, cache, client_id, venue);
     let type_name = "CustomFeed";
     let catalog_dir = CatalogTempDir::new("custom-no-identifier");
-    let catalog = ParquetDataCatalog::new(catalog_dir.path(), None, None, None, None);
+    let catalog = ParquetDataCatalog::builder()
+        .uri(catalog_dir.path())
+        .build()
+        .unwrap();
     write_custom_catalog_file(
         &catalog_dir,
         &catalog,
@@ -2802,7 +2808,10 @@ fn test_request_book_depth_no_client_no_catalog_emits_empty(
 #[cfg(feature = "streaming")]
 fn register_empty_catalog(data_engine: &mut DataEngine, label: &str) -> CatalogTempDir {
     let catalog_dir = CatalogTempDir::new(label);
-    let catalog = ParquetDataCatalog::new(catalog_dir.path(), None, None, None, None);
+    let catalog = ParquetDataCatalog::builder()
+        .uri(catalog_dir.path())
+        .build()
+        .unwrap();
     data_engine.register_catalog(Box::new(catalog), None);
     catalog_dir
 }
@@ -2814,7 +2823,10 @@ fn register_quote_catalog(
     last_timestamp: u64,
 ) -> CatalogTempDir {
     let catalog_dir = CatalogTempDir::new("quotes");
-    let catalog = ParquetDataCatalog::new(catalog_dir.path(), None, None, None, None);
+    let catalog = ParquetDataCatalog::builder()
+        .uri(catalog_dir.path())
+        .build()
+        .unwrap();
     catalog
         .write_to_parquet(
             &[QuoteTick::new(
@@ -2842,7 +2854,10 @@ fn register_trade_catalog(
     last_timestamp: u64,
 ) -> CatalogTempDir {
     let catalog_dir = CatalogTempDir::new("trades");
-    let catalog = ParquetDataCatalog::new(catalog_dir.path(), None, None, None, None);
+    let catalog = ParquetDataCatalog::builder()
+        .uri(catalog_dir.path())
+        .build()
+        .unwrap();
     catalog
         .write_to_parquet(
             &[TradeTick::new(
@@ -2870,7 +2885,10 @@ fn register_bar_catalog(
     last_timestamp: u64,
 ) -> CatalogTempDir {
     let catalog_dir = CatalogTempDir::new("bars");
-    let catalog = ParquetDataCatalog::new(catalog_dir.path(), None, None, None, None);
+    let catalog = ParquetDataCatalog::builder()
+        .uri(catalog_dir.path())
+        .build()
+        .unwrap();
     catalog
         .write_to_parquet(
             &[Bar::new(
@@ -2899,7 +2917,10 @@ fn register_custom_catalog(
     last_timestamp: u64,
 ) -> CatalogTempDir {
     let catalog_dir = CatalogTempDir::new("custom");
-    let catalog = ParquetDataCatalog::new(catalog_dir.path(), None, None, None, None);
+    let catalog = ParquetDataCatalog::builder()
+        .uri(catalog_dir.path())
+        .build()
+        .unwrap();
     write_custom_catalog_file(
         &catalog_dir,
         &catalog,
@@ -2944,7 +2965,10 @@ fn register_bar_catalog_with_bars(
     interval: Option<(u64, u64)>,
 ) -> CatalogTempDir {
     let catalog_dir = CatalogTempDir::new(label);
-    let catalog = ParquetDataCatalog::new(catalog_dir.path(), None, None, None, None);
+    let catalog = ParquetDataCatalog::builder()
+        .uri(catalog_dir.path())
+        .build()
+        .unwrap();
 
     let (start, end) = match interval {
         Some((s, e)) => (Some(UnixNanos::from(s)), Some(UnixNanos::from(e))),
@@ -3057,7 +3081,10 @@ fn register_funding_catalog_with_rates(
     interval: Option<(u64, u64)>,
 ) -> CatalogTempDir {
     let catalog_dir = CatalogTempDir::new(label);
-    let catalog = ParquetDataCatalog::new(catalog_dir.path(), None, None, None, None);
+    let catalog = ParquetDataCatalog::builder()
+        .uri(catalog_dir.path())
+        .build()
+        .unwrap();
 
     let (start, end) = match interval {
         Some((s, e)) => (Some(UnixNanos::from(s)), Some(UnixNanos::from(e))),
@@ -3106,7 +3133,10 @@ fn register_custom_catalog_with_data(
 ) -> CatalogTempDir {
     ensure_engine_custom_data_registered();
     let catalog_dir = CatalogTempDir::new(label);
-    let catalog = ParquetDataCatalog::new(catalog_dir.path(), None, None, None, None);
+    let catalog = ParquetDataCatalog::builder()
+        .uri(catalog_dir.path())
+        .build()
+        .unwrap();
 
     let (start, end) = match interval {
         Some((s, e)) => (Some(UnixNanos::from(s)), Some(UnixNanos::from(e))),
@@ -3150,7 +3180,10 @@ fn register_instrument_catalog_with_instruments(
     instruments: Vec<InstrumentAny>,
 ) -> CatalogTempDir {
     let catalog_dir = CatalogTempDir::new(label);
-    let catalog = ParquetDataCatalog::new(catalog_dir.path(), None, None, None, None);
+    let catalog = ParquetDataCatalog::builder()
+        .uri(catalog_dir.path())
+        .build()
+        .unwrap();
     catalog.write_instruments(instruments).unwrap();
     data_engine.register_catalog(Box::new(catalog), None);
     catalog_dir
@@ -3178,7 +3211,10 @@ fn register_depth_catalog_with_depths(
     interval: Option<(u64, u64)>,
 ) -> CatalogTempDir {
     let catalog_dir = CatalogTempDir::new(label);
-    let catalog = ParquetDataCatalog::new(catalog_dir.path(), None, None, None, None);
+    let catalog = ParquetDataCatalog::builder()
+        .uri(catalog_dir.path())
+        .build()
+        .unwrap();
 
     let (start, end) = match interval {
         Some((s, e)) => (Some(UnixNanos::from(s)), Some(UnixNanos::from(e))),
@@ -3218,7 +3254,10 @@ fn test_bar_list_prefills_each_catalog_start_independently(
     let first = BarType::from("AUD/USD.SIM-1-MINUTE-LAST-EXTERNAL");
     let second = BarType::from("AUD/USD.SIM-5-MINUTE-LAST-EXTERNAL");
     let catalog_dir = CatalogTempDir::new("bar-list-starts");
-    let catalog = ParquetDataCatalog::new(catalog_dir.path(), None, None, None, None);
+    let catalog = ParquetDataCatalog::builder()
+        .uri(catalog_dir.path())
+        .build()
+        .unwrap();
 
     for (bar_type, timestamp) in [(first, 3_000), (second, if equal { 3_000 } else { 7_000 })] {
         let bar = make_bar(
@@ -3445,7 +3484,10 @@ fn test_batch_writeback_records_only_successful_source_coverage(
         &mut engine,
     );
     let directory = CatalogTempDir::new("batch-source-writeback");
-    let catalog = ParquetDataCatalog::new(directory.path(), None, None, None, None);
+    let catalog = ParquetDataCatalog::builder()
+        .uri(directory.path())
+        .build()
+        .unwrap();
     let seed = quote_tick(second, "2.00000", "2.00010", 500);
     catalog
         .write_to_parquet(
@@ -3516,7 +3558,10 @@ fn test_batch_writeback_records_only_successful_source_coverage(
     };
 
     assert_eq!(response.data.as_ref(), &vec![quote]);
-    let mut catalog = ParquetDataCatalog::new(directory.path(), None, None, None, None);
+    let mut catalog = ParquetDataCatalog::builder()
+        .uri(directory.path())
+        .build()
+        .unwrap();
 
     for id in [first, second] {
         let missing = CatalogReader::get_missing_intervals_for_request(
@@ -3589,7 +3634,10 @@ fn test_single_request_writeback_coverage_boundaries(
         &mut engine,
     );
     let directory = CatalogTempDir::new("single-writeback");
-    let catalog = ParquetDataCatalog::new(directory.path(), None, None, None, None);
+    let catalog = ParquetDataCatalog::builder()
+        .uri(directory.path())
+        .build()
+        .unwrap();
 
     let (seed_start, seed_end, seed_ts) = if write_error {
         (1500, 2500, 1500)
@@ -3689,7 +3737,10 @@ fn test_single_request_writeback_coverage_boundaries(
 
     assert_eq!(returned.data.as_ref(), expected.as_slice());
     assert_eq!(engine.request_pipeline_count(), 0);
-    let mut catalog = ParquetDataCatalog::new(directory.path(), None, None, None, None);
+    let mut catalog = ParquetDataCatalog::builder()
+        .uri(directory.path())
+        .build()
+        .unwrap();
     let missing = CatalogReader::get_missing_intervals_for_request(
         &mut catalog,
         UnixNanos::from(1000),
@@ -3838,7 +3889,10 @@ fn test_quote_schema_request_bypasses_canonical_catalog(
         &mut engine,
     );
     let directory = CatalogTempDir::new("quote-schema-read");
-    let catalog = ParquetDataCatalog::new(directory.path(), None, None, None, None);
+    let catalog = ParquetDataCatalog::builder()
+        .uri(directory.path())
+        .build()
+        .unwrap();
     let canonical = ids
         .iter()
         .map(|id| quote_tick(*id, "9.00000", "9.00010", 1500))
@@ -3957,7 +4011,11 @@ fn test_remapped_response_does_not_certify_concrete_contract_coverage(
         &mut engine,
     );
     let directory = CatalogTempDir::new("remapped-source-coverage");
-    let catalog = ParquetDataCatalog::new(directory.path(), None, None, None, None);
+    let catalog = ParquetDataCatalog::builder()
+        .uri(directory.path())
+        .build()
+        .unwrap();
+
     let seeds = [
         quote_tick(first, "3.00000", "3.00010", 500),
         quote_tick(second, "4.00000", "4.00010", 500),
@@ -4044,7 +4102,10 @@ fn test_remapped_response_does_not_certify_concrete_contract_coverage(
 
     assert_eq!(response.data.as_ref(), rows.as_slice());
     assert_eq!(response.instrument_ids, vec![parent]);
-    let mut catalog = ParquetDataCatalog::new(directory.path(), None, None, None, None);
+    let mut catalog = ParquetDataCatalog::builder()
+        .uri(directory.path())
+        .build()
+        .unwrap();
 
     for (id, seed) in [first, second].into_iter().zip(seeds) {
         let missing = CatalogReader::get_missing_intervals_for_request(
@@ -4249,7 +4310,10 @@ fn test_trade_schema_preserves_source_rows_and_catalog_isolation(
         &mut engine,
     );
     let directory = CatalogTempDir::new("trade-schema-isolation");
-    let mut catalog = ParquetDataCatalog::new(directory.path(), None, None, None, None);
+    let mut catalog = ParquetDataCatalog::builder()
+        .uri(directory.path())
+        .build()
+        .unwrap();
     let canonical = ids
         .iter()
         .map(|id| make_trade(*id, "9.00000", 3, &format!("sequence-{id}"), 1500))
@@ -4355,7 +4419,10 @@ fn test_trade_schema_preserves_source_rows_and_catalog_isolation(
     assert_eq!(response.start, Some(UnixNanos::from(1000)));
     assert_eq!(response.end, Some(UnixNanos::from(3000)));
     assert_eq!(engine.request_pipeline_count(), 0);
-    let mut catalog = ParquetDataCatalog::new(directory.path(), None, None, None, None);
+    let mut catalog = ParquetDataCatalog::builder()
+        .uri(directory.path())
+        .build()
+        .unwrap();
 
     for (id, seed) in ids.iter().zip(canonical) {
         let query = CatalogQuery::new(NautilusDataType::TradeTick)

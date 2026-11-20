@@ -32,7 +32,7 @@ use rust_decimal::Decimal;
 use crate::{
     common::{
         enums::{TardisExchange, TardisOptionType},
-        parse::{parse_instrument_id, parse_option_kind, parse_timestamp},
+        parse::{option_terms, parse_instrument_id, parse_option_kind, parse_timestamp},
     },
     csv::{
         create_csv_reader, infer_precision, load::OptionsChainPrecision, matches_underlying_filter,
@@ -77,13 +77,9 @@ pub fn convert_options_chain_csv(
     config: &TardisOptionsChainCSVConverterConfig,
 ) -> anyhow::Result<()> {
     let underlyings = normalize_underlying_filters(config.underlyings.clone());
-    let catalog = ParquetDataCatalog::from_uri(
-        &config.catalog_path.to_string_lossy(),
-        None,
-        None,
-        None,
-        None,
-    )?;
+    let catalog = ParquetDataCatalog::builder()
+        .uri(&config.catalog_path)
+        .build()?;
     let mut precision_by_instrument: AHashMap<InstrumentId, OptionsChainPrecision> =
         AHashMap::new();
     let mut instrument_states: AHashMap<InstrumentId, InstrumentBuildState> = AHashMap::new();
@@ -400,6 +396,7 @@ fn create_crypto_option_from_options_chain_record(
     )?;
     let expiration = parse_timestamp(record.expiration);
     let option_kind = option_kind(record.option_type);
+    let (exercise_style, settlement_type) = option_terms(record.exchange);
 
     Ok(InstrumentAny::CryptoOption(
         CryptoOption::builder()
@@ -419,6 +416,8 @@ fn create_crypto_option_from_options_chain_record(
             .size_increment(size_increment)
             .lot_size(size_increment)
             .min_quantity(size_increment)
+            .maybe_exercise_style(exercise_style)
+            .maybe_settlement_type(settlement_type)
             .ts_event(parse_timestamp(record.timestamp))
             .ts_init(parse_timestamp(record.local_timestamp))
             .build()?,
@@ -465,7 +464,7 @@ mod tests {
 
     use nautilus_model::{
         data::{OptionGreeks, QuoteTick},
-        enums::OptionKind,
+        enums::{ExerciseStyle, OptionKind},
         instruments::Instrument,
     };
     use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
@@ -526,27 +525,20 @@ mod tests {
 
         convert_options_chain_csv(&config).unwrap();
 
-        let mut catalog = ParquetDataCatalog::new(temp_dir.path(), None, None, None, None);
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(temp_dir.path())
+            .build()
+            .unwrap();
         let instrument_id = "BTC-9JUN20-9875-P.DERIBIT".to_string();
         let quotes = catalog
-            .query::<QuoteTick>(
-                Some(vec![instrument_id.clone()]),
-                None,
-                None,
-                None,
-                None,
-                true,
-            )
+            .query::<QuoteTick>()
+            .identifiers(vec![instrument_id.clone()])
+            .execute()
             .unwrap();
         let greeks = catalog
-            .query::<OptionGreeks>(
-                Some(vec![instrument_id.clone()]),
-                None,
-                None,
-                None,
-                None,
-                true,
-            )
+            .query::<OptionGreeks>()
+            .identifiers(vec![instrument_id.clone()])
+            .execute()
             .unwrap();
         let instruments = catalog
             .query_instruments(Some(std::slice::from_ref(&instrument_id)))
@@ -568,6 +560,8 @@ mod tests {
         assert_eq!(option.id().to_string(), instrument_id);
         assert_eq!(option.raw_symbol(), Symbol::from("BTC-9JUN20-9875-P"));
         assert_eq!(option.option_kind, OptionKind::Put);
+        assert_eq!(option.exercise_style, Some(ExerciseStyle::European));
+        assert_eq!(option.settlement_type, None);
         assert_eq!(option.strike_price, Price::from("9875.0000"));
         assert_eq!(
             option.expiration_ns,
@@ -601,21 +595,21 @@ mod tests {
 
         convert_options_chain_csv(&config).unwrap();
 
-        let mut catalog = ParquetDataCatalog::new(temp_dir.path(), None, None, None, None);
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(temp_dir.path())
+            .build()
+            .unwrap();
         let call_id = "BTC-9JUN20-10000-C.DERIBIT".to_string();
         let next_expiry_id = "BTC-10JUN20-10000-C.DERIBIT".to_string();
         let call_quotes = catalog
-            .query::<QuoteTick>(Some(vec![call_id.clone()]), None, None, None, None, true)
+            .query::<QuoteTick>()
+            .identifiers(vec![call_id.clone()])
+            .execute()
             .unwrap();
         let next_expiry_greeks = catalog
-            .query::<OptionGreeks>(
-                Some(vec![next_expiry_id.clone()]),
-                None,
-                None,
-                None,
-                None,
-                true,
-            )
+            .query::<OptionGreeks>()
+            .identifiers(vec![next_expiry_id.clone()])
+            .execute()
             .unwrap();
 
         assert_eq!(call_quotes.len(), 1);
@@ -646,27 +640,20 @@ mod tests {
 
         convert_options_chain_csv(&config).unwrap();
 
-        let mut catalog = ParquetDataCatalog::new(temp_dir.path(), None, None, None, None);
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(temp_dir.path())
+            .build()
+            .unwrap();
         let instrument_id = "BTC-9JUN20-9875-P.DERIBIT".to_string();
         let quotes = catalog
-            .query::<QuoteTick>(
-                Some(vec![instrument_id.clone()]),
-                None,
-                None,
-                None,
-                None,
-                true,
-            )
+            .query::<QuoteTick>()
+            .identifiers(vec![instrument_id.clone()])
+            .execute()
             .unwrap();
         let greeks = catalog
-            .query::<OptionGreeks>(
-                Some(vec![instrument_id.clone()]),
-                None,
-                None,
-                None,
-                None,
-                true,
-            )
+            .query::<OptionGreeks>()
+            .identifiers(vec![instrument_id.clone()])
+            .execute()
             .unwrap();
 
         assert_eq!(quotes.len(), 3);
@@ -700,27 +687,20 @@ mod tests {
 
         convert_options_chain_csv(&config).unwrap();
 
-        let mut catalog = ParquetDataCatalog::new(temp_dir.path(), None, None, None, None);
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(temp_dir.path())
+            .build()
+            .unwrap();
         let instrument_id = "BTC-9JUN20-9875-P.DERIBIT".to_string();
         let quotes = catalog
-            .query::<QuoteTick>(
-                Some(vec![instrument_id.clone()]),
-                None,
-                None,
-                None,
-                None,
-                true,
-            )
+            .query::<QuoteTick>()
+            .identifiers(vec![instrument_id.clone()])
+            .execute()
             .unwrap();
         let greeks = catalog
-            .query::<OptionGreeks>(
-                Some(vec![instrument_id.clone()]),
-                None,
-                None,
-                None,
-                None,
-                true,
-            )
+            .query::<OptionGreeks>()
+            .identifiers(vec![instrument_id.clone()])
+            .execute()
             .unwrap();
 
         assert!(quotes.is_empty());
@@ -757,17 +737,26 @@ mod tests {
 
         convert_options_chain_csv(&config).unwrap();
 
-        let mut catalog = ParquetDataCatalog::new(&catalog_path, None, None, None, None);
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(&catalog_path)
+            .build()
+            .unwrap();
         let btc_id = "BTC-9JUN20-9875-P.DERIBIT".to_string();
         let eth_id = "ETH-9JUN20-250-P.DERIBIT".to_string();
         let btc_quotes = catalog
-            .query::<QuoteTick>(Some(vec![btc_id.clone()]), None, None, None, None, true)
+            .query::<QuoteTick>()
+            .identifiers(vec![btc_id.clone()])
+            .execute()
             .unwrap();
         let eth_quotes = catalog
-            .query::<QuoteTick>(Some(vec![eth_id.clone()]), None, None, None, None, true)
+            .query::<QuoteTick>()
+            .identifiers(vec![eth_id.clone()])
+            .execute()
             .unwrap();
         let eth_greeks = catalog
-            .query::<OptionGreeks>(Some(vec![eth_id.clone()]), None, None, None, None, true)
+            .query::<OptionGreeks>()
+            .identifiers(vec![eth_id.clone()])
+            .execute()
             .unwrap();
 
         assert_eq!(btc_quotes.len(), 1);

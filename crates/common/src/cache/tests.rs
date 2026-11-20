@@ -66,7 +66,7 @@ use nautilus_model::{
     orders::{
         Order, OrderAny, OrderError, OrderList,
         builder::OrderTestBuilder,
-        stubs::{TestOrderEventStubs, TestOrdersGenerator},
+        stubs::{OrderFilledTestBuilder, TestOrderEventStubs, TestOrderStubs, TestOrdersGenerator},
     },
     position::{Position, PositionReplayEvent},
     stubs::TestDefault,
@@ -2129,6 +2129,107 @@ fn test_build_index_replaces_combined_reload_and_preserves_persisted_mappings(
 }
 
 #[rstest]
+fn test_build_index_restores_open_orders_for_position_after_load(audusd_sim: CurrencyPair) {
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim);
+    let entry_order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument.id())
+        .client_order_id(ClientOrderId::new("O-ENTRY"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(100_000))
+        .build();
+    let mut entry_order = TestOrderStubs::make_accepted_order(&entry_order);
+    let fill = OrderFilledTestBuilder::new(&entry_order, &instrument)
+        .without_position_id()
+        .build();
+    entry_order.apply(fill.clone()).unwrap();
+
+    let OrderEventAny::Filled(mut position_fill) = fill else {
+        panic!("Expected the entry order to be filled");
+    };
+
+    // Recover the entry from fill history and the stop from the persisted mapping
+    let position_id = PositionId::new("P-ENTRY");
+    position_fill.position_id = Some(position_id);
+    let position = Position::new(&instrument, position_fill);
+    let destination = snapshot_test_position();
+    let destination_id = destination.id;
+    let strategy_id = position.strategy_id;
+    let entry_order_id = entry_order.client_order_id();
+    let stop_order_id = ClientOrderId::new("O-STOP");
+    let mut stop_order = OrderTestBuilder::new(OrderType::StopMarket)
+        .instrument_id(instrument.id())
+        .client_order_id(stop_order_id)
+        .strategy_id(position.strategy_id)
+        .side(OrderSide::Sell)
+        .quantity(position.quantity)
+        .trigger_price(Price::from("0.99900"))
+        .reduce_only(true)
+        .build();
+    let accepted = TestOrderEventStubs::accepted(
+        &stop_order,
+        position.account_id,
+        VenueOrderId::new("V-STOP"),
+    );
+    stop_order.apply(accepted).unwrap();
+
+    let database = SnapshotBlobTestDatabase {
+        orders: AHashMap::from([(entry_order_id, entry_order), (stop_order_id, stop_order)]),
+        positions: AHashMap::from([(position_id, position), (destination_id, destination)]),
+        order_positions: AHashMap::from([(stop_order_id, position_id)]),
+        ..Default::default()
+    };
+
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+    futures::executor::block_on(cache.cache_all()).unwrap();
+    cache.build_index();
+
+    assert_eq!(cache.position_id(&stop_order_id), Some(&position_id));
+    assert_eq!(cache.order_ref(&stop_order_id).unwrap().position_id(), None);
+    assert!(cache.is_order_open(&stop_order_id));
+    assert_eq!(
+        order_id_set(&cache.orders_for_position(&position_id)),
+        AHashSet::from([entry_order_id, stop_order_id]),
+    );
+    assert!(cache.check_integrity());
+
+    let venue = instrument.id().venue;
+    cache
+        .add_position_id(&position_id, &venue, &entry_order_id, &strategy_id)
+        .unwrap();
+
+    for order_id in [entry_order_id, stop_order_id] {
+        cache
+            .add_position_id(&destination_id, &venue, &order_id, &strategy_id)
+            .unwrap();
+    }
+
+    assert_eq!(cache.position_id(&stop_order_id), Some(&destination_id));
+    assert_eq!(
+        order_id_set(&cache.orders_for_position(&destination_id)),
+        AHashSet::from([entry_order_id, stop_order_id]),
+    );
+
+    let stop_order = cache.order_owned(&stop_order_id).unwrap();
+    let canceled = TestOrderEventStubs::canceled(
+        &stop_order,
+        stop_order.account_id().unwrap(),
+        stop_order.venue_order_id(),
+    );
+    cache.update_order(&canceled).unwrap();
+    cache.purge_order(stop_order_id, false).unwrap();
+
+    assert_eq!(
+        order_id_set(&cache.orders_for_position(&position_id)),
+        AHashSet::from([entry_order_id]),
+    );
+    assert_eq!(
+        order_id_set(&cache.orders_for_position(&destination_id)),
+        AHashSet::from([entry_order_id]),
+    );
+    assert!(cache.check_integrity());
+}
+
+#[rstest]
 #[case::retained(false)]
 #[case::cleared(true)]
 fn test_build_index_restores_bidirectional_venue_order_id_lookup(
@@ -2574,6 +2675,16 @@ fn test_cache_positions_loads_persisted_position_oms() {
 }
 
 #[rstest]
+fn test_cache_all_reads_oms_after_positions() {
+    let (database, calls) = SnapshotBlobTestDatabase::database_recorder();
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+
+    futures::executor::block_on(cache.cache_all()).unwrap();
+
+    assert_eq!(calls.lock().recovery_reads, ["load_all", "load"]);
+}
+
+#[rstest]
 fn test_cache_positions_without_persisted_oms_remains_unspecified() {
     let position = snapshot_test_position();
     let position_id = position.id;
@@ -2697,6 +2808,76 @@ fn test_check_integrity_detects_missing_or_stale_index_entries(
                 .insert(PositionId::from("P-INTEGRITY-STALE"));
         }
     }
+
+    assert!(!cache.check_integrity());
+}
+
+#[rstest]
+#[case::venue_accounts(|cache: &mut Cache| {
+    let account_id = AccountId::from("STALE-001");
+    let venue = account_id.get_issuer();
+    cache.index.venue_accounts.entry(venue).or_default().insert(account_id);
+})]
+#[case::venue_order_ids(|cache: &mut Cache| {
+    let client_order_id = ClientOrderId::from("O-STALE");
+    cache.index.venue_order_ids.insert(VenueOrderId::from("V-STALE"), client_order_id);
+})]
+#[case::client_order_ids(|cache: &mut Cache| {
+    let venue_order_id = VenueOrderId::from("V-STALE");
+    cache.index.client_order_ids.insert(ClientOrderId::from("O-STALE"), venue_order_id);
+})]
+#[case::order_position(|cache: &mut Cache| {
+    let position_id = PositionId::from("P-STALE");
+    cache.index.order_position.insert(ClientOrderId::from("O-STALE"), position_id);
+})]
+#[case::order_strategy(|cache: &mut Cache| {
+    let strategy_id = StrategyId::from("S-STALE");
+    cache.index.order_strategy.insert(ClientOrderId::from("O-STALE"), strategy_id);
+})]
+#[case::position_strategy(|cache: &mut Cache| {
+    let strategy_id = StrategyId::from("S-STALE");
+    cache.index.position_strategy.insert(PositionId::from("P-STALE"), strategy_id);
+})]
+#[case::position_orders(|cache: &mut Cache| {
+    cache.index.position_orders.entry(PositionId::from("P-STALE")).or_default();
+})]
+#[case::strategy_orders(|cache: &mut Cache| {
+    let strategy_orders = cache.index.strategy_orders.entry(StrategyId::from("S-STALE"));
+    strategy_orders.or_default().insert(ClientOrderId::from("O-STALE"));
+})]
+#[case::strategy_positions(|cache: &mut Cache| {
+    let strategy_positions = cache.index.strategy_positions.entry(StrategyId::from("S-STALE"));
+    strategy_positions.or_default().insert(PositionId::from("P-STALE"));
+})]
+#[case::orders_emulated(|cache: &mut Cache| {
+    cache.index.orders_emulated.insert(ClientOrderId::from("O-STALE"));
+})]
+#[case::orders_active_local(|cache: &mut Cache| {
+    cache.index.orders_active_local.insert(ClientOrderId::from("O-STALE"));
+})]
+#[case::orders_inflight(|cache: &mut Cache| {
+    cache.index.orders_inflight.insert(ClientOrderId::from("O-STALE"));
+})]
+#[case::orders_open(|cache: &mut Cache| {
+    cache.index.orders_open.insert(ClientOrderId::from("O-STALE"));
+})]
+#[case::orders_closed(|cache: &mut Cache| {
+    cache.index.orders_closed.insert(ClientOrderId::from("O-STALE"));
+})]
+#[case::positions_open(|cache: &mut Cache| {
+    cache.index.positions_open.insert(PositionId::from("P-STALE"));
+})]
+#[case::positions_closed(|cache: &mut Cache| {
+    cache.index.positions_closed.insert(PositionId::from("P-STALE"));
+})]
+#[case::exec_algorithms(|cache: &mut Cache| {
+    cache.index.exec_algorithms.insert(ExecAlgorithmId::from("STALE"));
+})]
+fn test_check_integrity_detects_stale_index_entry(
+    mut cache: Cache,
+    #[case] corrupt: fn(&mut Cache),
+) {
+    corrupt(&mut cache);
 
     assert!(!cache.check_integrity());
 }
@@ -4699,6 +4880,98 @@ fn test_order_mut_writes_propagate_to_subsequent_reads(mut cache: Cache, audusd_
 }
 
 #[rstest]
+fn test_add_order_indexes_accepted_snapshot(mut cache: Cache, audusd_sim: CurrencyPair) {
+    let venue_order_id = VenueOrderId::new("V-INSERT-ACCEPTED");
+    let account_id = AccountId::new("SIM-ACCEPTED");
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(audusd_sim.id)
+        .client_order_id(ClientOrderId::new("O-INSERT-ACCEPTED"))
+        .price(Price::from("1.00000"))
+        .quantity(Quantity::from(100_000))
+        .build();
+    let client_order_id = order.client_order_id();
+    let accepted = TestOrderEventStubs::accepted(&order, account_id, venue_order_id);
+    order.apply(accepted).unwrap();
+
+    cache.add_order(order, None, None, false).unwrap();
+
+    let assert_indexes = |cache: &Cache| {
+        assert_eq!(
+            cache.venue_order_id(&client_order_id),
+            Some(&venue_order_id)
+        );
+        assert_eq!(
+            cache.client_order_id(&venue_order_id),
+            Some(&client_order_id)
+        );
+        assert_eq!(
+            cache.client_order_ids_open(None, None, None, Some(&account_id)),
+            AHashSet::from([client_order_id]),
+        );
+    };
+
+    assert_indexes(&cache);
+    cache.build_index();
+    assert_indexes(&cache);
+}
+
+#[rstest]
+fn test_add_order_rejects_conflicting_snapshot_venue_id_history(
+    mut cache: Cache,
+    audusd_sim: CurrencyPair,
+) {
+    let owner_id = ClientOrderId::new("O-OWNER");
+    let claimant_id = ClientOrderId::new("O-CLAIMANT");
+    let historical_id = VenueOrderId::new("V-OWNED");
+    let current_id = VenueOrderId::new("V-CURRENT");
+    let account_id = AccountId::new("SIM-001");
+    cache
+        .add_venue_order_id(&owner_id, &historical_id, false)
+        .unwrap();
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(audusd_sim.id)
+        .client_order_id(claimant_id)
+        .price(Price::from("1.00000"))
+        .quantity(Quantity::from(100_000))
+        .build();
+    let accepted = TestOrderEventStubs::accepted(&order, account_id, historical_id);
+    order.apply(accepted).unwrap();
+    let updated = build_order_updated(
+        order.trader_id(),
+        order.strategy_id(),
+        order.instrument_id(),
+        claimant_id,
+        order.quantity(),
+        Some(current_id),
+        Some(account_id),
+        order.price(),
+        None,
+        None,
+    );
+    order.apply(OrderEventAny::Updated(updated)).unwrap();
+
+    let error = cache.add_order(order, None, None, false).unwrap_err();
+
+    assert_eq!(
+        error.downcast_ref::<VenueOrderIdOwnershipError>(),
+        Some(&VenueOrderIdOwnershipError {
+            venue_order_id: historical_id,
+            existing_client_order_id: owner_id,
+            claimant_client_order_id: claimant_id,
+        }),
+    );
+    assert!(!cache.order_exists(&claimant_id));
+    assert!(
+        cache
+            .client_order_ids_open(None, None, None, None)
+            .is_empty()
+    );
+    assert_eq!(cache.venue_order_id(&claimant_id), None);
+    assert_eq!(cache.client_order_id(&current_id), None);
+    assert_eq!(cache.client_order_id(&historical_id), Some(&owner_id));
+}
+
+#[rstest]
 fn test_add_order_replace_existing_overwrites_value(mut cache: Cache, audusd_sim: CurrencyPair) {
     let order = OrderTestBuilder::new(OrderType::Limit)
         .instrument_id(audusd_sim.id)
@@ -5218,6 +5491,151 @@ fn test_replace_order_overwrites_value(mut cache: Cache, audusd_sim: CurrencyPai
     assert_eq!(
         cache.order(&client_order_id).unwrap().position_id(),
         Some(PositionId::from("P-REPLACED"))
+    );
+}
+
+#[rstest]
+fn test_replace_order_cleans_up_orphaned_source_position(
+    mut cache: Cache,
+    audusd_sim: CurrencyPair,
+) {
+    let old_position_id = PositionId::new("P-UNCACHED");
+    let destination = snapshot_test_position();
+    let mut order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(audusd_sim.id)
+        .client_order_id(ClientOrderId::new("O-MOVED"))
+        .quantity(Quantity::from(100_000))
+        .build();
+    let client_order_id = order.client_order_id();
+    cache
+        .add_order(order.clone(), Some(old_position_id), None, false)
+        .unwrap();
+    cache
+        .add_position_without_order(&destination, OmsType::Netting)
+        .unwrap();
+
+    order.set_position_id(Some(destination.id));
+    cache.replace_order(&order).unwrap();
+
+    assert_eq!(cache.position_id(&client_order_id), Some(&destination.id));
+    assert_eq!(
+        order_id_set(&cache.orders_for_position(&destination.id)),
+        AHashSet::from([client_order_id]),
+    );
+    assert!(cache.orders_for_position(&old_position_id).is_empty());
+    assert!(cache.check_integrity());
+}
+
+#[rstest]
+#[case::linked_only(false)]
+#[case::backed_by_fill(true)]
+fn test_replace_order_moves_position_indexes(
+    mut cache: Cache,
+    audusd_sim: CurrencyPair,
+    #[case] backed_by_fill: bool,
+) {
+    let old_position = snapshot_test_position();
+    let old_position_id = old_position.id;
+    let new_position_id = PositionId::new("P-DESTINATION");
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim.clone());
+    let destination_strategy_id = StrategyId::new("DESTINATION-001");
+    let mut destination_fill = old_position.events[0].clone();
+    destination_fill.position_id = Some(new_position_id);
+    destination_fill.client_order_id = ClientOrderId::new("O-DESTINATION-ENTRY");
+    destination_fill.trade_id = TradeId::new("T-DESTINATION-ENTRY");
+    destination_fill.strategy_id = destination_strategy_id;
+    let new_position = Position::new(&instrument, destination_fill);
+
+    let client_order_id = if backed_by_fill {
+        old_position.opening_order_id
+    } else {
+        ClientOrderId::new("O-MOVED")
+    };
+
+    let mut order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(audusd_sim.id)
+        .client_order_id(client_order_id)
+        .quantity(Quantity::from(100_000))
+        .build();
+    order.set_position_id(Some(old_position_id));
+    cache
+        .add_order(order.clone(), Some(old_position_id), None, false)
+        .unwrap();
+    cache
+        .add_position_without_order(&old_position, OmsType::Netting)
+        .unwrap();
+    cache
+        .add_position_without_order(&new_position, OmsType::Netting)
+        .unwrap();
+
+    order.set_position_id(Some(new_position_id));
+    cache.replace_order(&order).unwrap();
+
+    let expected_old_orders: AHashSet<_> = backed_by_fill
+        .then_some(client_order_id)
+        .into_iter()
+        .collect();
+    let order_strategy_id = order.strategy_id();
+
+    let assert_indexes = |cache: &Cache| {
+        assert_eq!(cache.position_id(&client_order_id), Some(&new_position_id));
+        assert_eq!(
+            cache
+                .position_for_order(&client_order_id)
+                .map(|position| position.id),
+            Some(new_position_id),
+        );
+        assert_eq!(
+            order_id_set(&cache.orders_for_position(&old_position_id)),
+            expected_old_orders,
+        );
+        assert_eq!(
+            order_id_set(&cache.orders_for_position(&new_position_id)),
+            AHashSet::from([client_order_id]),
+        );
+        assert_eq!(
+            cache.strategy_id_for_position(&new_position_id),
+            Some(&destination_strategy_id),
+        );
+        assert_eq!(
+            cache.position_ids(None, None, Some(&order_strategy_id), None),
+            AHashSet::from([old_position_id]),
+        );
+    };
+
+    assert_indexes(&cache);
+    cache.build_index();
+    assert_indexes(&cache);
+}
+
+#[rstest]
+#[case::unset(None)]
+#[case::unchanged(Some(PositionId::new("P-SNAPSHOT")))]
+fn test_replace_order_preserves_independently_indexed_position(
+    mut cache: Cache,
+    audusd_sim: CurrencyPair,
+    #[case] snapshot_position_id: Option<PositionId>,
+) {
+    let mut order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(audusd_sim.id)
+        .quantity(Quantity::from(100_000))
+        .build();
+    order.set_position_id(snapshot_position_id);
+    let client_order_id = order.client_order_id();
+    let indexed_position_id = PositionId::new("P-INDEXED");
+    cache
+        .add_order(order.clone(), Some(indexed_position_id), None, false)
+        .unwrap();
+
+    cache.replace_order(&order).unwrap();
+
+    assert_eq!(
+        cache.position_id(&client_order_id),
+        Some(&indexed_position_id),
+    );
+    assert_eq!(
+        order_id_set(&cache.orders_for_position(&indexed_position_id)),
+        AHashSet::from([client_order_id]),
     );
 }
 
@@ -6031,13 +6449,22 @@ fn test_orders_filtered_results_and_borrows(
 }
 
 #[rstest]
-fn test_cache_positions_returned_sorted_by_position_id(mut cache: Cache, audusd_sim: CurrencyPair) {
+#[case(3)]
+#[case(64)]
+fn test_cache_positions_returned_sorted_by_position_id(
+    mut cache: Cache,
+    audusd_sim: CurrencyPair,
+    #[case] count: usize,
+) {
     // Mirror of test_cache_orders_returned_sorted_by_client_order_id for the
     // positions path; get_positions_for_ids now sorts by PositionId so the
     // own-book replay and reconciliation flows see a stable sequence.
     let instrument = InstrumentAny::CurrencyPair(audusd_sim);
+    let expected: Vec<_> = (0..count)
+        .map(|i| PositionId::new(format!("POS-{i:03}")))
+        .collect();
 
-    for raw in ["POS-303", "POS-101", "POS-202"] {
+    for position_id in expected.iter().rev() {
         let order = OrderTestBuilder::new(OrderType::Market)
             .instrument_id(instrument.id())
             .side(OrderSide::Buy)
@@ -6047,7 +6474,7 @@ fn test_cache_positions_returned_sorted_by_position_id(mut cache: Cache, audusd_
             &order,
             &instrument,
             None,
-            Some(PositionId::new(raw)),
+            Some(*position_id),
             None,
             None,
             None,
@@ -6069,14 +6496,7 @@ fn test_cache_positions_returned_sorted_by_position_id(mut cache: Cache, audusd_
         .map(|p| p.id)
         .collect();
 
-    assert_eq!(
-        returned,
-        vec![
-            PositionId::new("POS-101"),
-            PositionId::new("POS-202"),
-            PositionId::new("POS-303"),
-        ],
-    );
+    assert_eq!(returned, expected);
 }
 
 #[rstest]
@@ -7840,16 +8260,50 @@ fn test_price_when_empty(cache: Cache, audusd_sim: CurrencyPair, #[case] price_t
 }
 
 #[rstest]
-fn test_price_when_some(mut cache: Cache, audusd_sim: CurrencyPair) {
+#[case(PriceType::Bid, "1.00001")]
+#[case(PriceType::Ask, "1.00003")]
+#[case(PriceType::Last, "1.00002")]
+#[case(PriceType::Mark, "1.00000")]
+fn test_price_when_some(
+    mut cache: Cache,
+    audusd_sim: CurrencyPair,
+    #[case] price_type: PriceType,
+    #[case] expected: &str,
+) {
+    let quote = QuoteTick::new(
+        audusd_sim.id,
+        Price::from("1.00001"),
+        Price::from("1.00003"),
+        Quantity::from(100_000),
+        Quantity::from(100_000),
+        UnixNanos::from(5),
+        UnixNanos::from(10),
+    );
+
+    let trade = TradeTick::new(
+        audusd_sim.id,
+        Price::from("1.00002"),
+        Quantity::from(100_000),
+        AggressorSide::Buy,
+        TradeId::new("TR-1"),
+        UnixNanos::from(5),
+        UnixNanos::from(10),
+    );
+
     let mark_price = MarkPriceUpdate::new(
         audusd_sim.id,
         Price::from("1.00000"),
         UnixNanos::from(5),
         UnixNanos::from(10),
     );
+
+    cache.add_quote(quote).unwrap();
+    cache.add_trade(trade).unwrap();
     cache.add_mark_price(mark_price).unwrap();
-    let result = cache.price(&audusd_sim.id, PriceType::Mark);
-    assert_eq!(result, Some(mark_price.value));
+
+    let result = cache.price(&audusd_sim.id, price_type);
+
+    assert_eq!(result, Some(Price::from(expected)));
 }
 
 #[rstest]
@@ -8074,6 +8528,7 @@ fn test_price_mid_defi_precisions(mut cache: Cache, audusd_sim: CurrencyPair) {
             Some((max - 1, precision)),
         );
         assert_eq!(max % 10, 0);
+
         for (bid_raw, ask_raw, expected_raw) in [
             (max - 1, max, max),
             (max - 2, max - 1, max - 2),
@@ -8138,13 +8593,13 @@ fn test_quote_tick_when_some(mut cache: Cache) {
 }
 
 #[rstest]
-fn test_quote_ticks_when_empty(cache: Cache, audusd_sim: CurrencyPair) {
+fn test_quotes_when_empty(cache: Cache, audusd_sim: CurrencyPair) {
     let result = cache.quotes(&audusd_sim.id);
     assert!(result.is_none());
 }
 
 #[rstest]
-fn test_quote_ticks_when_some(mut cache: Cache) {
+fn test_quotes_when_some(mut cache: Cache) {
     let quotes = vec![
         QuoteTick::default(),
         QuoteTick::default(),
@@ -8170,13 +8625,13 @@ fn test_trade_tick_when_some(mut cache: Cache) {
 }
 
 #[rstest]
-fn test_trade_ticks_when_empty(cache: Cache, audusd_sim: CurrencyPair) {
+fn test_trades_when_empty(cache: Cache, audusd_sim: CurrencyPair) {
     let result = cache.trades(&audusd_sim.id);
     assert!(result.is_none());
 }
 
 #[rstest]
-fn test_trade_ticks_when_some(mut cache: Cache) {
+fn test_trades_when_some(mut cache: Cache) {
     let trades = vec![
         TradeTick::default(),
         TradeTick::default(),
@@ -10858,8 +11313,8 @@ fn test_purge_instrument_removes_market_data_and_preserves_history() {
     assert!(position.is_closed());
 
     assert!(cache.instrument(&instrument_id).is_some());
-    assert!(cache.has_quote_ticks(&instrument_id));
-    assert!(cache.has_trade_ticks(&instrument_id));
+    assert!(cache.has_quotes(&instrument_id));
+    assert!(cache.has_trades(&instrument_id));
     assert!(cache.has_bars(&bar_type));
     assert!(cache.order_book(&instrument_id).is_some());
     assert!(cache.mark_price(&instrument_id).is_some());
@@ -10871,8 +11326,8 @@ fn test_purge_instrument_removes_market_data_and_preserves_history() {
     cache.purge_instrument(instrument_id);
 
     assert!(cache.instrument(&instrument_id).is_none());
-    assert!(!cache.has_quote_ticks(&instrument_id));
-    assert!(!cache.has_trade_ticks(&instrument_id));
+    assert!(!cache.has_quotes(&instrument_id));
+    assert!(!cache.has_trades(&instrument_id));
     assert!(!cache.has_bars(&bar_type));
     assert!(cache.order_book(&instrument_id).is_none());
     assert!(cache.mark_price(&instrument_id).is_none());
@@ -12818,6 +13273,69 @@ fn test_closed_position_insertion_indexes_and_purges(
 }
 
 #[rstest]
+fn test_replace_position_moves_netting_account_index(mut cache: Cache, audusd_sim: CurrencyPair) {
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim);
+    let netting_id = format!("{}-{}", instrument.id(), StrategyId::test_default());
+    let position_id = closed_position_in_cache(&mut cache, &instrument, &netting_id);
+    let old_account_id = cache.position(&position_id).unwrap().account_id;
+    let new_account_id = AccountId::new("SIM-REOPEN");
+    let other_position = snapshot_test_position();
+    cache
+        .add_position_without_order(&other_position, OmsType::Hedging)
+        .unwrap();
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument.id())
+        .client_order_id(ClientOrderId::new("O-REOPEN"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(100_000))
+        .build();
+    let fill = OrderFilledTestBuilder::new(&order, &instrument)
+        .position_id(position_id)
+        .account_id(new_account_id)
+        .trade_id(TradeId::new("T-REOPEN"))
+        .ts_event(UnixNanos::from(3_000_000_000))
+        .build();
+
+    let OrderEventAny::Filled(fill) = fill else {
+        panic!("Expected the reopen fill");
+    };
+
+    let reopened = Position::new(&instrument, fill);
+    cache
+        .replace_position(&reopened, OmsType::Netting, true, false)
+        .unwrap();
+
+    let assert_indexes = |cache: &Cache| {
+        assert_eq!(
+            cache.position(&position_id).unwrap().account_id,
+            new_account_id
+        );
+        assert_eq!(cache.oms_type(&position_id), Some(OmsType::Netting));
+        assert_eq!(
+            cache.position_ids(None, None, None, Some(&old_account_id)),
+            AHashSet::from([other_position.id]),
+        );
+        assert_eq!(
+            cache.position_open_ids(None, None, None, Some(&old_account_id)),
+            AHashSet::from([other_position.id]),
+        );
+        assert_eq!(
+            cache.position_ids(None, None, None, Some(&new_account_id)),
+            AHashSet::from([position_id]),
+        );
+        assert_eq!(
+            cache.position_open_ids(None, None, None, Some(&new_account_id)),
+            AHashSet::from([position_id]),
+        );
+        assert!(cache.position_closed_ids(None, None, None, None).is_empty());
+    };
+
+    assert_indexes(&cache);
+    cache.build_index();
+    assert_indexes(&cache);
+}
+
+#[rstest]
 fn test_position_flip_netting_mode_cleans_up_closed_index() {
     // Regression test for NETTING position flip index corruption (issue #3081)
     // Verifies that when a position ID is reused in NETTING mode,
@@ -13350,6 +13868,7 @@ type CacheDatabaseCalls = Arc<Mutex<CacheDatabaseCallLog>>;
 
 #[derive(Default)]
 struct CacheDatabaseCallLog {
+    recovery_reads: Vec<&'static str>,
     metadata_writes: Vec<&'static str>,
     market_data_writes: Vec<&'static str>,
     instrument_loads: Vec<InstrumentId>,
@@ -13529,6 +14048,7 @@ impl CacheDatabaseAdapter for SnapshotBlobTestDatabase {
     }
 
     async fn load_all(&self) -> anyhow::Result<CacheMap> {
+        self.database_calls.lock().recovery_reads.push("load_all");
         Ok(CacheMap {
             currencies: self.currencies.clone(),
             instrument_closes: self.instrument_closes.lock().clone(),
@@ -13542,6 +14062,7 @@ impl CacheDatabaseAdapter for SnapshotBlobTestDatabase {
     }
 
     fn load(&self) -> anyhow::Result<AHashMap<String, Bytes>> {
+        self.database_calls.lock().recovery_reads.push("load");
         Ok(self.general.clone())
     }
 
@@ -13945,6 +14466,7 @@ impl CacheDatabaseAdapter for SnapshotBlobTestDatabase {
             .lock()
             .actor_updates
             .push((*actor_id, state.clone()));
+
         if self.fail_persistence_io {
             anyhow::bail!("state I/O failed");
         }
@@ -13960,6 +14482,7 @@ impl CacheDatabaseAdapter for SnapshotBlobTestDatabase {
             .lock()
             .strategy_updates
             .push((*strategy_id, state.clone()));
+
         if self.fail_persistence_io {
             anyhow::bail!("state I/O failed");
         }
