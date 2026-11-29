@@ -890,6 +890,8 @@ impl DataEngine {
                     now_ns,
                     Some(catalog_response_params(cmd.params.as_ref())),
                 )));
+                self.inflight_requests
+                    .insert(cmd.request_id, RequestCommand::Instrument(cmd));
                 self.response(response);
                 return Ok(());
             }
@@ -1025,6 +1027,8 @@ impl DataEngine {
             now_ns,
             Some(catalog_response_params(cmd.params.as_ref())),
         ));
+        self.inflight_requests
+            .insert(cmd.request_id, RequestCommand::Instruments(cmd));
         self.response(response);
         Ok(())
     }
@@ -2193,10 +2197,10 @@ mod tests {
 
         let result = build_empty_response(
             &request,
-            UnixNanos::from(1u64),
-            UnixNanos::from(2u64),
+            UnixNanos::from(1_u64),
+            UnixNanos::from(2_u64),
             None,
-            UnixNanos::from(3u64),
+            UnixNanos::from(3_u64),
         );
 
         assert_eq!(

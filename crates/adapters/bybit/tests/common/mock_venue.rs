@@ -57,6 +57,8 @@ pub(super) struct TestServerState {
     pub(super) subscriptions: Arc<tokio::sync::Mutex<Vec<String>>>,
     pub(super) disconnect_trigger: Arc<AtomicBool>,
     pub(super) reject_trade_websocket: Arc<AtomicBool>,
+    pub(super) private_connections_at_instrument_request: Arc<tokio::sync::Mutex<Vec<usize>>>,
+    pub(super) instruments_empty: Arc<AtomicBool>,
     pub(super) empty_orders_realtime: Arc<AtomicBool>,
     pub(super) rejected_orders_realtime: Arc<AtomicBool>,
     pub(super) cancel_all_delayed_reports: Arc<AtomicBool>,
@@ -100,6 +102,8 @@ impl Default for TestServerState {
             subscriptions: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             disconnect_trigger: Arc::new(AtomicBool::new(false)),
             reject_trade_websocket: Arc::new(AtomicBool::new(false)),
+            private_connections_at_instrument_request: Arc::default(),
+            instruments_empty: Arc::default(),
             empty_orders_realtime: Arc::new(AtomicBool::new(false)),
             rejected_orders_realtime: Arc::new(AtomicBool::new(false)),
             cancel_all_delayed_reports: Arc::new(AtomicBool::new(false)),
@@ -139,7 +143,10 @@ fn has_auth_headers(headers: &HeaderMap) -> bool {
         && headers.contains_key("x-bapi-timestamp")
 }
 
-async fn handle_get_instruments(query: Query<HashMap<String, String>>) -> impl IntoResponse {
+async fn handle_get_instruments(
+    State(state): State<TestServerState>,
+    query: Query<HashMap<String, String>>,
+) -> impl IntoResponse {
     let category = query.get("category").map(String::as_str);
 
     let filename = match category {
@@ -154,7 +161,7 @@ async fn handle_get_instruments(query: Query<HashMap<String, String>>) -> impl I
                     "retCode": 10001,
                     "retMsg": "Invalid category",
                     "result": {},
-                    "time": 1704470400123i64
+                    "time": 1_704_470_400_123_i64
                 })),
             )
                 .into_response();
@@ -162,7 +169,9 @@ async fn handle_get_instruments(query: Query<HashMap<String, String>>) -> impl I
     };
 
     let mut instruments = load_test_data(filename);
-    if category == Some("linear") {
+    if state.instruments_empty.load(Ordering::Relaxed) {
+        instruments["result"]["list"] = json!([]);
+    } else if category == Some("linear") {
         let list = instruments["result"]["list"].as_array_mut().unwrap();
         let mut sol = list[1].clone();
         sol["symbol"] = json!("SOLUSDT");
@@ -170,6 +179,12 @@ async fn handle_get_instruments(query: Query<HashMap<String, String>>) -> impl I
         list.push(sol);
     }
 
+    let private_connections = state.private_ws_connections.load(Ordering::Relaxed);
+    state
+        .private_connections_at_instrument_request
+        .lock()
+        .await
+        .push(private_connections);
     Json(instruments).into_response()
 }
 
@@ -186,7 +201,7 @@ async fn handle_get_fee_rate(
                 "retCode": 10003,
                 "retMsg": "Invalid API key",
                 "result": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -207,7 +222,7 @@ async fn handle_get_wallet_balance(
                 "retCode": 10003,
                 "retMsg": "Invalid API key",
                 "result": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -231,7 +246,7 @@ async fn handle_get_positions(
                 "retCode": 10003,
                 "retMsg": "Invalid API key",
                 "result": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -261,7 +276,7 @@ async fn handle_get_empty_report_list(headers: HeaderMap) -> impl IntoResponse {
                 "retCode": 10003,
                 "retMsg": "Invalid API key",
                 "result": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -275,7 +290,7 @@ async fn handle_get_empty_report_list(headers: HeaderMap) -> impl IntoResponse {
             "nextPageCursor": ""
         },
         "retExtInfo": {},
-        "time": 1704470400123i64
+        "time": 1_704_470_400_123_i64
     }))
     .into_response()
 }
@@ -292,7 +307,7 @@ async fn handle_get_orders_realtime(
                 "retCode": 10003,
                 "retMsg": "Invalid API key",
                 "result": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -356,7 +371,7 @@ async fn handle_get_orders_realtime(
                 "nextPageCursor": ""
             },
             "retExtInfo": {},
-            "time": 1704470400123i64
+            "time": 1_704_470_400_123_i64
         }))
         .into_response();
     }
@@ -395,7 +410,7 @@ async fn handle_post_order(headers: HeaderMap, body: Bytes) -> impl IntoResponse
                 "retCode": 10003,
                 "retMsg": "Invalid API key",
                 "result": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -408,7 +423,7 @@ async fn handle_post_order(headers: HeaderMap, body: Bytes) -> impl IntoResponse
                 "retCode": 10001,
                 "retMsg": "Invalid JSON body",
                 "result": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -422,7 +437,7 @@ async fn handle_post_order(headers: HeaderMap, body: Bytes) -> impl IntoResponse
             "orderLinkId": order_req.get("orderLinkId").and_then(|v| v.as_str()).unwrap_or("")
         },
         "retExtInfo": {},
-        "time": 1704470400123i64
+        "time": 1_704_470_400_123_i64
     }))
     .into_response()
 }
@@ -439,7 +454,7 @@ async fn handle_cancel_order(
                 "retCode": 10003,
                 "retMsg": "Invalid API key",
                 "result": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -457,7 +472,7 @@ async fn handle_cancel_order(
             "retCode": ret_code,
             "retMsg": format!("Test venue rejection {ret_code}"),
             "result": {},
-            "time": 1704470400123i64
+            "time": 1_704_470_400_123_i64
         }))
         .into_response();
     }
@@ -470,7 +485,7 @@ async fn handle_cancel_order(
             "orderLinkId": "test-order"
         },
         "retExtInfo": {},
-        "time": 1704470400123i64
+        "time": 1_704_470_400_123_i64
     }))
     .into_response()
 }
@@ -498,7 +513,7 @@ async fn handle_cancel_all_orders(
                 "retCode": 10003,
                 "retMsg": "Invalid API key",
                 "result": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -511,7 +526,7 @@ async fn handle_cancel_all_orders(
         "retMsg": "OK",
         "result": { "list": [] },
         "retExtInfo": {},
-        "time": 1704470400123i64
+        "time": 1_704_470_400_123_i64
     }))
     .into_response()
 }
@@ -538,7 +553,7 @@ async fn handle_switch_mode(
         "retMsg": "OK",
         "result": {},
         "retExtInfo": {},
-        "time": 1704470400123i64,
+        "time": 1_704_470_400_123_i64,
     }))
     .into_response()
 }
@@ -565,7 +580,7 @@ async fn handle_set_leverage(
         "retMsg": "OK",
         "result": {},
         "retExtInfo": {},
-        "time": 1704470400123i64,
+        "time": 1_704_470_400_123_i64,
     }))
     .into_response()
 }
@@ -592,7 +607,7 @@ async fn handle_set_margin_mode(
         "retMsg": "OK",
         "result": {},
         "retExtInfo": {},
-        "time": 1704470400123i64,
+        "time": 1_704_470_400_123_i64,
     }))
     .into_response()
 }
@@ -604,7 +619,7 @@ async fn handle_post_repay(State(state): State<TestServerState>) -> impl IntoRes
         "retMsg": "OK",
         "result": {"resultStatus": "SU"},
         "retExtInfo": {},
-        "time": 1704470400123i64
+        "time": 1_704_470_400_123_i64
     }))
 }
 
@@ -620,7 +635,7 @@ async fn handle_post_borrow(
                 "retCode": 10003,
                 "retMsg": "Invalid API key",
                 "result": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -634,7 +649,7 @@ async fn handle_post_borrow(
         "retMsg": "OK",
         "result": {"coin": coin, "amount": "0"},
         "retExtInfo": {},
-        "time": 1704470400123i64
+        "time": 1_704_470_400_123_i64
     }))
     .into_response()
 }
@@ -651,7 +666,7 @@ async fn handle_post_no_convert_repay(
                 "retCode": 10003,
                 "retMsg": "Invalid API key",
                 "result": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -665,7 +680,7 @@ async fn handle_post_no_convert_repay(
         "retMsg": "OK",
         "result": {"resultStatus": result_status},
         "retExtInfo": {},
-        "time": 1704470400123i64
+        "time": 1_704_470_400_123_i64
     }))
     .into_response()
 }
@@ -679,7 +694,7 @@ async fn handle_server_time() -> impl IntoResponse {
             "timeNano": "1704470400123456789"
         },
         "retExtInfo": {},
-        "time": 1704470400123i64
+        "time": 1_704_470_400_123_i64
     }))
 }
 

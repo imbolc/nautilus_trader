@@ -1450,7 +1450,7 @@ mod tests {
             .unwrap();
         let id = "io:ANTH-USD-PERP.HYPERLIQUID";
 
-        let trades = [10_000u64, 20_000].map(|ts| {
+        let trades = [10_000_u64, 20_000].map(|ts| {
             TradeTick::new(
                 InstrumentId::from(id),
                 Price::from("12.34"),
@@ -1508,7 +1508,9 @@ mod tests {
 
             let actual = stored_batches
                 .into_iter()
-                .flat_map(|batch| TradeTick::decode_batch(schema.metadata(), batch).unwrap())
+                .flat_map(|batch| {
+                    TradeTick::decode_batch(&schema.metadata().into(), batch).unwrap()
+                })
                 .collect::<Vec<_>>();
 
             assert_eq!(target, stored);

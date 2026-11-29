@@ -350,12 +350,13 @@ impl DataClient for KalshiDataClient {
     }
 
     fn is_connected(&self) -> bool {
-        self.connected.load(Ordering::Acquire)
+        self.session_tasks.is_open()
             && !self.sender.is_closed()
             && self
                 .ws_client
                 .as_ref()
                 .is_some_and(KalshiWebSocketClient::is_active)
+            && self.connected.load(Ordering::Acquire)
     }
 
     fn is_disconnected(&self) -> bool {
@@ -455,6 +456,10 @@ impl DataClient for KalshiDataClient {
                 !self.sender.is_closed(),
                 "data event receiver closed during connect"
             );
+            anyhow::ensure!(
+                self.is_connected(),
+                "Kalshi data client lost readiness during connect"
+            );
             Ok(())
         }
         .await;
@@ -469,7 +474,6 @@ impl DataClient for KalshiDataClient {
             return Err(e);
         }
 
-        self.connected.store(true, Ordering::Release);
         guard.disarm();
         log::info!("Connected {}", self.client_id);
         Ok(())
@@ -722,18 +726,20 @@ impl DataClient for KalshiDataClient {
         parse_ticker(instrument_id)?;
         request.client_id.get_or_insert(self.client_id);
         let provider = Arc::clone(&self.provider);
-        let selected = self.instruments.contains(&instrument_id);
+        let publish = request.start.is_none()
+            && request.end.is_none()
+            && self.instruments.contains(&instrument_id);
         let context = Arc::clone(&self.context);
         let sender = self.sender.clone();
         let lifecycle = Arc::clone(&self.lifecycle);
         let stamp = lifecycle.begin_read();
         self.spawn_request(async move {
             let instrument = provider.load_instrument(&request).await?;
-            if selected {
+            if publish {
                 lifecycle.apply(instrument.clone(), stamp, &context, &sender)?;
             }
 
-            let guard = if selected {
+            let guard = if publish {
                 Some(lifecycle.response_guard(&[&instrument])?)
             } else {
                 None
@@ -752,6 +758,7 @@ impl DataClient for KalshiDataClient {
         );
         request.client_id.get_or_insert(self.client_id);
         let provider = Arc::clone(&self.provider);
+        let publish = request.start.is_none() && request.end.is_none();
         let selected = self.instruments.clone();
         let context = Arc::clone(&self.context);
         let sender = self.sender.clone();
@@ -786,28 +793,28 @@ impl DataClient for KalshiDataClient {
             }
 
             let instruments = provider.load_instruments(&scoped).await?;
-            for instrument in &instruments {
-                if let InstrumentAny::BinaryOption(instrument) = instrument
-                    && selected.contains(&instrument.id)
-                {
-                    lifecycle.apply(instrument.clone(), stamp, &context, &sender)?;
+            let guard = if publish {
+                let definitions: Vec<_> = instruments
+                    .iter()
+                    .filter_map(|instrument| match instrument {
+                        InstrumentAny::BinaryOption(instrument)
+                            if selected.contains(&instrument.id) =>
+                        {
+                            Some(instrument)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+
+                for instrument in &definitions {
+                    lifecycle.apply((*instrument).clone(), stamp, &context, &sender)?;
                 }
-            }
 
-            let definitions: Vec<_> = instruments
-                .iter()
-                .filter_map(|instrument| match instrument {
-                    InstrumentAny::BinaryOption(instrument)
-                        if selected.contains(&instrument.id) =>
-                    {
-                        Some(instrument)
-                    }
-                    _ => None,
-                })
-                .collect();
+                Some(lifecycle.response_guard(&definitions)?)
+            } else {
+                None
+            };
 
-            let guard = lifecycle.response_guard(&definitions)?;
-            drop(definitions);
             let result = provider.respond_instruments(request, instruments);
             drop(guard);
             result
@@ -980,6 +987,7 @@ impl Session {
                 lifecycle_recovered = true;
 
                 if let Some(startup) = startup.take() {
+                    self.connected.store(true, Ordering::Release);
                     let _ = startup.send(Ok(()));
                 }
             }
@@ -1332,6 +1340,35 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/common/data_peer.rs"
         ));
+    }
+
+    #[tokio::test]
+    async fn closed_session_generation_cannot_report_connected() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let peer = peer::Peer::new().await;
+            let id = parse_instrument_id("KXBTC15M-26OCT162345-45").unwrap();
+            let (sender, _events) = tokio::sync::mpsc::unbounded_channel();
+            let mut client = KalshiDataClient::new(
+                *KALSHI_CLIENT_ID,
+                peer.config.clone(),
+                vec![id],
+                sender.into(),
+            )
+            .unwrap();
+            let (ws_client, _receiver) = KalshiWebSocketClient::new(peer.config.clone()).unwrap();
+            ws_client.connect().await.unwrap();
+            client.ws_client = Some(ws_client.clone());
+            client.connected.store(true, Ordering::Release);
+            assert!(client.is_connected());
+
+            // Keep the transport ready while the session generation closes admission
+            client.session_tasks.begin_shutdown();
+            assert!(client.is_disconnected());
+            assert!(ws_client.is_active());
+            ws_client.stop().await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[rstest]

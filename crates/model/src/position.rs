@@ -163,6 +163,9 @@ pub struct Position {
     /// Entry notional consumed by inverse closes in the current episode.
     #[serde(default, skip_serializing_if = "Decimal::is_zero")]
     pub inverse_entry_notional_closed: Decimal,
+    /// The first fill whose retained settlement commission contributes to a cycle with no fills.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fee_only_fill_id: Option<UUID4>,
 }
 
 #[expect(clippy::large_enum_variant)]
@@ -258,6 +261,7 @@ impl Position {
             allows_negative_price: Some(instrument.allows_negative_price()),
             inverse_gross_pnl_closed: Decimal::ZERO,
             inverse_entry_notional_closed: Decimal::ZERO,
+            fee_only_fill_id: None,
         };
 
         item.check_accounting()?;
@@ -319,12 +323,19 @@ impl Position {
             allows_negative_price: self.allows_negative_price,
             inverse_gross_pnl_closed: self.inverse_gross_pnl_closed,
             inverse_entry_notional_closed: self.inverse_entry_notional_closed,
+            fee_only_fill_id: self.fee_only_fill_id,
         }
     }
 
     /// Returns a snapshot copy without durable replay or fill-void history.
     #[must_use]
     pub fn clone_for_snapshot(&self) -> Self {
+        let mut snapshot = self.clone_cycle();
+        snapshot.fee_only_fill_id = self.fee_only_fill_id();
+        snapshot
+    }
+
+    fn clone_cycle(&self) -> Self {
         let mut snapshot = self.clone_without_events();
         snapshot.events.clone_from(&self.events);
         snapshot.adjustments.clone_from(&self.adjustments);
@@ -433,6 +444,8 @@ impl Position {
 
     fn replay_retained_fills(&mut self, filtered_events: &[OrderFilled]) -> CorrectnessResult<()> {
         let first_event = &filtered_events[0];
+
+        // Malformed replay prices must still fail when the journal omits retained fills
         let restatement_indexes = Self::price_restatement_indexes(&self.replay_events);
 
         let start = self.replay_events.iter().position(|event| {
@@ -441,6 +454,14 @@ impl Position {
                 PositionReplayEvent::Filled(fill) if fill.event_id == first_event.event_id
             )
         });
+
+        let Some(start) = start else {
+            for event in filtered_events {
+                self.apply_fill(event, false)?;
+            }
+
+            return Ok(());
+        };
 
         let remaining_orders: AHashSet<_> = filtered_events
             .iter()
@@ -451,26 +472,20 @@ impl Position {
             .map(|event| (event.event_id, event))
             .collect();
 
-        if let Some(start) = start {
-            let replay = self.replay_events.clone();
-            for (index, event) in replay.iter().enumerate().skip(start) {
-                let PositionReplayEvent::Filled(fill) = event else {
-                    continue;
-                };
+        let replay = self.replay_events.clone();
+        for (index, event) in replay.iter().enumerate().skip(start) {
+            let PositionReplayEvent::Filled(fill) = event else {
+                continue;
+            };
 
-                if !remaining_orders.contains(&fill.client_order_id) {
-                    continue;
-                }
-
-                if restatement_indexes.contains(&index) {
-                    self.apply_price_restatement(fill, false)?;
-                } else if let Some(effective) = effective_by_id.get(&fill.event_id) {
-                    self.apply_fill(effective, false)?;
-                }
+            if !remaining_orders.contains(&fill.client_order_id) {
+                continue;
             }
-        } else {
-            for event in filtered_events {
-                self.apply_fill(event, false)?;
+
+            if restatement_indexes.contains(&index) {
+                self.apply_price_restatement(fill, false)?;
+            } else if let Some(effective) = effective_by_id.get(&fill.event_id) {
+                self.apply_fill(effective, false)?;
             }
         }
 
@@ -651,6 +666,7 @@ impl Position {
         next.replay_events = std::mem::take(&mut self.replay_events);
         next.fill_voids = std::mem::take(&mut self.fill_voids);
         next.events.push(fill.clone());
+        next.fee_only_fill_id = None;
         next.trade_ids.insert(fill.trade_id);
         if record_replay {
             next.replay_events
@@ -714,6 +730,7 @@ impl Position {
 
     fn reset_cycle(&mut self, fill: &OrderFilled) -> CorrectnessResult<()> {
         self.events.clear();
+        self.fee_only_fill_id = None;
         self.trade_ids.clear();
         self.adjustments.clear();
         self.buy_qty = Quantity::zero(self.size_precision);
@@ -795,21 +812,9 @@ impl Position {
             return false;
         }
 
-        let mut latest = None;
-
-        for event in &self.replay_events {
-            let PositionReplayEvent::Filled(existing) = event else {
-                continue;
-            };
-
-            if existing.trade_id == fill.trade_id
-                && existing.client_order_id == fill.client_order_id
-            {
-                latest = Some(existing.last_px);
-            }
-        }
-
-        latest.is_some_and(|price| price != fill.last_px)
+        self.replay_fills_for_trade(fill.client_order_id, fill.trade_id)
+            .next_back()
+            .is_some_and(|existing| existing.last_px != fill.last_px)
     }
 
     fn matches_recorded_fill(&self, fill: &OrderFilled) -> bool {
@@ -829,27 +834,27 @@ impl Position {
             return false;
         }
 
-        let mut latest = None;
+        self.replay_fills_for_trade(fill.client_order_id, fill.trade_id)
+            .take_while(|existing| existing.event_id != fill.event_id)
+            .last()
+            .is_some_and(|existing| existing.last_px != fill.last_px)
+    }
 
-        for event in &self.replay_events {
-            let PositionReplayEvent::Filled(existing) = event else {
-                continue;
-            };
-
-            if existing.trade_id != fill.trade_id
-                || existing.client_order_id != fill.client_order_id
-            {
-                continue;
-            }
-
-            if existing.event_id == fill.event_id {
-                return latest.is_some_and(|price| price != fill.last_px);
-            }
-
-            latest = Some(existing.last_px);
-        }
-
-        latest.is_some_and(|price| price != fill.last_px)
+    fn replay_fills_for_trade(
+        &self,
+        client_order_id: ClientOrderId,
+        trade_id: TradeId,
+    ) -> impl DoubleEndedIterator<Item = &OrderFilled> {
+        self.replay_events
+            .iter()
+            .filter_map(move |event| match event {
+                PositionReplayEvent::Filled(fill)
+                    if fill.client_order_id == client_order_id && fill.trade_id == trade_id =>
+                {
+                    Some(fill)
+                }
+                _ => None,
+            })
     }
 
     fn apply_price_restatement(
@@ -1086,22 +1091,6 @@ impl Position {
         Ok(price)
     }
 
-    fn voidable_replay_fill<'a>(
-        restatement_indexes: &AHashSet<usize>,
-        index: usize,
-        replay_event: &'a PositionReplayEvent,
-    ) -> Option<&'a OrderFilled> {
-        let PositionReplayEvent::Filled(fill) = replay_event else {
-            return None;
-        };
-
-        if restatement_indexes.contains(&index) {
-            return None;
-        }
-
-        Some(fill)
-    }
-
     fn price_restatement_indexes(replay_events: &[PositionReplayEvent]) -> AHashSet<usize> {
         let mut latest_px = AHashMap::new();
         let mut indexes = AHashSet::new();
@@ -1112,13 +1101,10 @@ impl Position {
             };
 
             let key = (fill.trade_id, fill.client_order_id);
-            if let Some(price) = latest_px.get(&key)
-                && *price != fill.last_px
-            {
+            let previous = latest_px.insert(key, fill.last_px);
+            if previous.is_some_and(|price| price != fill.last_px) {
                 indexes.insert(index);
             }
-
-            latest_px.insert(key, fill.last_px);
         }
 
         indexes
@@ -1193,7 +1179,19 @@ impl Position {
                 .instrument_class
                 .divides_notional_by_price(self.is_inverse)
         {
-            self.avg_px_open = inverse_avg_px(prior_qty, self.avg_px_open, last_qty, last_px)?;
+            let avg_px = self.avg_px_open;
+            check_predicate_true(
+                avg_px > Decimal::ZERO && last_px > Decimal::ZERO,
+                "inverse prices must be positive",
+            )?;
+
+            // Cross-multiply the harmonic mean to avoid rounding reciprocal prices
+            let numerator = mul_rounded(mul_rounded(open_qty, avg_px)?, last_px)?;
+            let denominator = add_rounded(
+                mul_rounded(prior_qty, last_px)?,
+                mul_rounded(last_qty, avg_px)?,
+            )?;
+            self.avg_px_open = div(numerator, denominator)?;
             self.cost_open = mul_rounded(self.avg_px_open, open_qty)?;
         } else {
             self.cost_open = add_rounded(self.cost_open, mul_rounded(last_px, last_qty)?)?;
@@ -1273,11 +1271,21 @@ impl Position {
 
     fn accumulate_pnl(&mut self, change: Decimal) -> CorrectnessResult<()> {
         let prior = self.realized_decimal()?;
-        let total = add_pnl(prior, change, self.settlement_currency)?;
-        let rounded = money(total, self.settlement_currency)?;
-        self.realized_pnl_remainder = sub(total, amount(rounded)?)?;
+        let (rounded, remainder) = self.realized_pnl_after(prior, change)?;
+        self.realized_pnl_remainder = remainder;
         self.realized_pnl = Some(rounded);
         Ok(())
+    }
+
+    fn realized_pnl_after(
+        &self,
+        prior: Decimal,
+        change: Decimal,
+    ) -> CorrectnessResult<(Money, Decimal)> {
+        let total = add_pnl(prior, change, self.settlement_currency)?;
+        let rounded = money(total, self.settlement_currency)?;
+        let remainder = sub(total, amount(rounded)?)?;
+        Ok((rounded, remainder))
     }
 
     fn realized_decimal(&self) -> CorrectnessResult<Decimal> {
@@ -1492,9 +1500,8 @@ impl Position {
                 "settlement_currency",
             )?;
             let prior = self.realized_decimal()?;
-            let total = add_pnl(prior, amount(change)?, self.settlement_currency)?;
-            let rounded = money(total, self.settlement_currency)?;
-            (Some(rounded), sub(total, amount(rounded)?)?)
+            let (rounded, remainder) = self.realized_pnl_after(prior, amount(change)?)?;
+            (Some(rounded), remainder)
         } else {
             (self.realized_pnl, self.realized_pnl_remainder)
         };
@@ -1675,9 +1682,97 @@ impl Position {
             commission_voided,
         });
 
-        let closed = next.rebuild_from_replay()?;
+        let closed = next.rebuild_from_replay(|_| {})?;
         *self = next;
         Ok(closed)
+    }
+
+    /// Returns copies of cycles closed before the current one, in replay order.
+    /// The copies keep this position's ID.
+    ///
+    /// Applies the same fill voids as the current position, using only its retained replay history.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the retained replay history cannot be applied.
+    pub fn replay_closed_cycles(&self) -> CorrectnessResult<Vec<Self>> {
+        let prior_accounts: AHashMap<_, _> = self
+            .replay_events
+            .iter()
+            .filter_map(|event| match event {
+                PositionReplayEvent::Filled(fill) if fill.account_id != self.account_id => {
+                    Some((fill.event_id, fill.account_id))
+                }
+                _ => None,
+            })
+            .collect();
+
+        let mut cycles = Vec::new();
+        self.clone().rebuild_from_replay(|position| {
+            let mut snapshot = position.clone_cycle();
+
+            let account_id = position
+                .events
+                .first()
+                .map(|fill| fill.account_id)
+                .or_else(|| {
+                    position
+                        .fee_only_fill_id
+                        .and_then(|id| prior_accounts.get(&id).copied())
+                })
+                .or_else(|| position.adjustment_pnl_account_id());
+
+            if let Some(account_id) = account_id {
+                snapshot.account_id = account_id;
+            }
+
+            cycles.push(snapshot);
+        })?;
+
+        Ok(cycles)
+    }
+
+    /// Returns the first PnL adjustment's account for a cycle with only adjustment PnL.
+    #[must_use]
+    pub fn adjustment_pnl_account_id(&self) -> Option<AccountId> {
+        if !self.events.is_empty() || self.commissions.contains_key(&self.settlement_currency) {
+            return None;
+        }
+
+        self.adjustments
+            .iter()
+            .find(|adjustment| adjustment.pnl_change.is_some())
+            .map(|adjustment| adjustment.account_id)
+    }
+
+    /// Returns the fill ID for a fill-free close with retained settlement commission, when known.
+    ///
+    /// Recovers the ID from retained replay for positions written before the ID was stored.
+    #[must_use]
+    pub fn fee_only_fill_id(&self) -> Option<UUID4> {
+        if self.fee_only_fill_id.is_some() {
+            return self.fee_only_fill_id;
+        }
+
+        if !self.events.is_empty()
+            || !self.is_closed()
+            || self.fill_voids.is_empty()
+            || !self.commissions.contains_key(&self.settlement_currency)
+        {
+            return None;
+        }
+
+        let mut replayed = self.clone();
+        if replayed.rebuild_from_replay(|_| {}).is_ok()
+            && replayed.is_closed()
+            && replayed.ts_last == self.ts_last
+            && replayed.realized_pnl == self.realized_pnl
+            && replayed.commissions == self.commissions
+        {
+            replayed.fee_only_fill_id
+        } else {
+            None
+        }
     }
 
     /// Returns durable fill fragments matching an order trade in local application order.
@@ -1691,15 +1786,13 @@ impl Position {
         self.replay_events
             .iter()
             .enumerate()
-            .filter_map(|(index, event)| match event {
-                PositionReplayEvent::Filled(fill)
-                    if fill.client_order_id == client_order_id
-                        && fill.trade_id == trade_id
-                        && !restatement_indexes.contains(&index) =>
-                {
-                    Some(fill)
-                }
-                _ => None,
+            .filter_map(|(index, event)| {
+                Self::voidable_replay_fill(
+                    &restatement_indexes,
+                    index,
+                    event,
+                    (client_order_id, trade_id),
+                )
             })
             .collect()
     }
@@ -1707,7 +1800,10 @@ impl Position {
     // The banked total assumes `replay_events` spans every cycle this position archived, since
     // settling replaces all of its frames with one worth that total. Bounding the log has to
     // preserve it at trim time; `Cache::settle_position_snapshots` documents the two ways.
-    fn rebuild_from_replay(&mut self) -> CorrectnessResult<Option<Money>> {
+    fn rebuild_from_replay(
+        &mut self,
+        mut archive_close: impl FnMut(&Self),
+    ) -> CorrectnessResult<Option<Money>> {
         let replay_events = self.replay_events.clone();
         let restatement_indexes = Self::price_restatement_indexes(&replay_events);
         let mut quantity_removed = AHashMap::<usize, Quantity>::new();
@@ -1754,6 +1850,7 @@ impl Position {
                         effective_qty,
                         effective_commission,
                         &mut closed_cycles_pnl,
+                        &mut archive_close,
                     )?;
                 }
                 PositionReplayEvent::Adjusted(adjustment) => {
@@ -1775,12 +1872,13 @@ impl Position {
         effective_qty: Quantity,
         effective_commission: Option<Money>,
         closed_cycles_pnl: &mut Option<Money>,
+        archive_close: &mut impl FnMut(&Self),
     ) -> CorrectnessResult<()> {
         if effective_qty.is_zero() {
             if let Some(commission) =
                 effective_commission.filter(|commission| !commission.is_zero())
                 && let Some(realized_pnl) =
-                    self.apply_surviving_fill_commission(fill, commission)?
+                    self.apply_surviving_fill_commission(fill, commission, archive_close)?
             {
                 *closed_cycles_pnl = Some(Self::bank_closed_cycle_pnl(
                     *closed_cycles_pnl,
@@ -1796,6 +1894,7 @@ impl Position {
         if self.side == PositionSide::Flat
             && let Some(realized_pnl) = self.realized_pnl
         {
+            archive_close(self);
             *closed_cycles_pnl = Some(Self::bank_closed_cycle_pnl(
                 *closed_cycles_pnl,
                 realized_pnl,
@@ -1817,18 +1916,14 @@ impl Position {
     ) -> CorrectnessResult<()> {
         let mut remaining_qty = correction.voided_qty;
         let mut remaining_commission = correction.commission_voided;
+        let order_trade = (correction.event.client_order_id, correction.event.trade_id);
 
         for (index, replay_event) in replay_events.iter().enumerate().rev() {
-            let Some(fill) = Self::voidable_replay_fill(restatement_indexes, index, replay_event)
+            let Some(fill) =
+                Self::voidable_replay_fill(restatement_indexes, index, replay_event, order_trade)
             else {
                 continue;
             };
-
-            if fill.client_order_id != correction.event.client_order_id
-                || fill.trade_id != correction.event.trade_id
-            {
-                continue;
-            }
 
             if !remaining_qty.is_zero() {
                 let removed = remaining_qty.min(fill.last_qty);
@@ -1853,6 +1948,25 @@ impl Position {
         Ok(())
     }
 
+    fn voidable_replay_fill<'a>(
+        restatement_indexes: &AHashSet<usize>,
+        index: usize,
+        replay_event: &'a PositionReplayEvent,
+        order_trade: (ClientOrderId, TradeId),
+    ) -> Option<&'a OrderFilled> {
+        let PositionReplayEvent::Filled(fill) = replay_event else {
+            return None;
+        };
+
+        if (fill.client_order_id, fill.trade_id) != order_trade
+            || restatement_indexes.contains(&index)
+        {
+            return None;
+        }
+
+        Some(fill)
+    }
+
     fn bank_closed_cycle_pnl(
         total: Option<Money>,
         realized_pnl: Money,
@@ -1868,14 +1982,18 @@ impl Position {
         &mut self,
         fill: &OrderFilled,
         commission: Money,
+        archive_close: &mut impl FnMut(&Self),
     ) -> CorrectnessResult<Option<Money>> {
         let is_base_commission =
             self.is_currency_pair && self.base_currency == Some(commission.currency);
         let reopens =
             self.side == PositionSide::Flat && is_base_commission && !amount(commission)?.is_zero();
         let closed_cycles_pnl_previous = reopens.then_some(self.realized_pnl).flatten();
-
         if reopens {
+            if closed_cycles_pnl_previous.is_some() {
+                archive_close(self);
+            }
+
             self.reset_cycle(fill)?;
         }
 
@@ -1887,6 +2005,11 @@ impl Position {
             .ok_or_else(|| invalid("position commission overflow"))?;
         self.commissions.insert(commission.currency, total);
         if commission.currency == self.settlement_currency {
+            if self.events.is_empty() && self.realized_pnl.is_none() {
+                self.opening_order_id = fill.client_order_id;
+                self.fee_only_fill_id = Some(fill.event_id);
+            }
+
             self.accumulate_pnl(-amount(commission)?)?;
         }
 
@@ -1953,7 +2076,7 @@ impl Position {
         self.apply_adjustment_state(adjustment, false)
     }
 
-    fn latest_fill_voids(&self) -> Vec<&PositionFillVoid> {
+    fn latest_fill_voids(&self) -> impl Iterator<Item = &PositionFillVoid> {
         let mut latest = IndexMap::<(ClientOrderId, TradeId), &PositionFillVoid>::new();
         for correction in &self.fill_voids {
             latest.insert(
@@ -1961,7 +2084,8 @@ impl Position {
                 correction,
             );
         }
-        latest.into_values().collect()
+
+        latest.into_values()
     }
 
     fn reset_derived_state(&mut self) {
@@ -1974,6 +2098,7 @@ impl Position {
     fn clear_derived_state(&mut self) {
         // Empty purge retains legacy peak quantity, opening average, and closing order metadata
         self.events.clear();
+        self.fee_only_fill_id = None;
         self.trade_ids.clear();
         self.adjustments.clear();
         self.buy_qty = Quantity::zero(self.size_precision);
@@ -2536,36 +2661,25 @@ pub(crate) fn proportion(
     Err(invalid("position proportional allocation overflow"))
 }
 
-fn decimal_quotient(dividend: U512, divisor: U512, scale: u32, negative: bool) -> Option<Decimal> {
+pub(crate) fn decimal_quotient(
+    dividend: U512,
+    divisor: U512,
+    scale: u32,
+    negative: bool,
+) -> Option<Decimal> {
+    let mantissa = u128::try_from(rounded_quotient(dividend, divisor)).ok()?;
+    let mantissa = i128::try_from(mantissa).ok()?;
+    from_raw(if negative { -mantissa } else { mantissa }, scale).ok()
+}
+
+pub(crate) fn rounded_quotient(dividend: U512, divisor: U512) -> U512 {
     let mut quotient = dividend / divisor;
     let doubled = (dividend % divisor) * U512::from(2_u8);
     if doubled > divisor || (doubled == divisor && quotient % U512::from(2_u8) != U512::ZERO) {
         quotient += U512::ONE;
     }
 
-    let mantissa = u128::try_from(quotient).ok()?;
-    let mantissa = i128::try_from(mantissa).ok()?;
-    from_raw(if negative { -mantissa } else { mantissa }, scale).ok()
-}
-
-/// Returns the inverse average price after `qty` at `px` adds to `prior_qty` at `avg_px`.
-///
-/// Inverse contracts are worth `qty / px` in base currency, so the average is the harmonic mean
-/// `(prior_qty + qty) / (prior_qty / avg_px + qty / px)`, evaluated without reciprocals so an
-/// average with an exact decimal form stays exact.
-fn inverse_avg_px(
-    prior_qty: Decimal,
-    avg_px: Decimal,
-    qty: Decimal,
-    px: Decimal,
-) -> CorrectnessResult<Decimal> {
-    check_predicate_true(
-        avg_px > Decimal::ZERO && px > Decimal::ZERO,
-        "inverse prices must be positive",
-    )?;
-    let numerator = mul_rounded(mul_rounded(add(prior_qty, qty)?, avg_px)?, px)?;
-    let denominator = add_rounded(mul_rounded(prior_qty, px)?, mul_rounded(qty, avg_px)?)?;
-    div(numerator, denominator)
+    quotient
 }
 
 /// Returns the inverse average price after `qty` of `open_qty` at `avg_px` moves from
@@ -2895,18 +3009,13 @@ pub fn fold_net_position(legs: &[(Decimal, Decimal, u64)]) -> (Decimal, Decimal)
         if same_side {
             let total_abs = net_signed_qty.abs() + p_qty.abs();
             net_avg_px = (net_signed_qty.abs() * net_avg_px + p_qty.abs() * p_px) / total_abs;
-            net_signed_qty = new_net;
-        } else if new_net.is_zero()
-            || new_net.is_sign_negative() == net_signed_qty.is_sign_negative()
-        {
-            net_signed_qty = new_net;
-            if new_net.is_zero() {
-                net_avg_px = Decimal::ZERO;
-            }
-        } else {
-            net_signed_qty = new_net;
+        } else if new_net.is_zero() {
+            net_avg_px = Decimal::ZERO;
+        } else if new_net.is_sign_negative() != net_signed_qty.is_sign_negative() {
             net_avg_px = p_px;
         }
+
+        net_signed_qty = new_net;
     }
 
     (net_signed_qty, net_avg_px)
@@ -2914,6 +3023,8 @@ pub fn fold_net_position(legs: &[(Decimal, Decimal, u64)]) -> (Decimal, Decimal)
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "defi")]
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::str::FromStr;
 
     use ahash::AHashSet;
@@ -3337,7 +3448,8 @@ mod tests {
         let instrument = InstrumentAny::CryptoPerpetual(btcusd_bybit);
         let fill =
             |trade_id, side, qty, px| inverse_fill(&instrument, "P-1", trade_id, side, qty, px);
-        let mut position = Position::new(&instrument, fill("T-1", OrderSide::Buy, "50", "10000.0"));
+        let opening = fill("T-1", OrderSide::Buy, "50", "10000.0");
+        let mut position = Position::new(&instrument, opening.clone());
 
         position
             .apply_adjustment(PositionAdjusted::new(
@@ -3360,6 +3472,9 @@ mod tests {
 
         assert!(position.accepts_price_restatement(&restatement));
         position.try_apply(&restatement).unwrap();
+        assert!(!position.accepts_price_restatement(&restatement));
+        assert!(!position.is_price_restatement(&opening));
+        assert!(position.is_price_restatement(&restatement));
 
         let restatement_with_wrong_side = fill("T-1", OrderSide::Sell, "50", "60000.0");
         let replay_len = position.replay_events.len();
@@ -6594,6 +6709,7 @@ mod tests {
             .currency(fill.currency)
             .liquidity_side(fill.liquidity_side)
             .build();
+        let fill_id = fill.event_id;
         let mut position = Position::new(&instrument, fill);
 
         position
@@ -6605,6 +6721,22 @@ mod tests {
         assert_eq!(position.commissions(), vec![Money::from("1.00 USD")]);
         assert_eq!(position.realized_pnl, Some(Money::from("-1.00 USD")));
         assert!(position.events.is_empty());
+        assert_eq!(position.fee_only_fill_id, Some(fill_id));
+
+        let snapshot = position.clone_for_snapshot();
+        let mut encoded = serde_json::to_value(snapshot).unwrap();
+        let restored: Position = serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(restored.fee_only_fill_id, Some(fill_id));
+        encoded.as_object_mut().unwrap().remove("fee_only_fill_id");
+        let legacy: Position = serde_json::from_value(encoded).unwrap();
+        assert_eq!(legacy.fee_only_fill_id, None);
+        assert_eq!(legacy.fee_only_fill_id(), None);
+
+        let mut encoded = serde_json::to_value(position).unwrap();
+        encoded.as_object_mut().unwrap().remove("fee_only_fill_id");
+        let legacy: Position = serde_json::from_value(encoded).unwrap();
+        assert_eq!(legacy.fee_only_fill_id(), Some(fill_id));
+        assert_eq!(legacy.clone_for_snapshot().fee_only_fill_id, Some(fill_id));
     }
 
     #[rstest]
@@ -8059,6 +8191,29 @@ mod tests {
         assert_eq!(position.trade_ids.len(), 1);
         assert_eq!(position.events[0].client_order_id, order2.client_order_id());
         assert!(position.trade_ids.contains(&TradeId::new("2")));
+    }
+
+    #[cfg(feature = "defi")]
+    #[rstest]
+    fn test_purge_checks_restatement_prices_without_first_retained_fill(
+        mut stub_position_long: Position,
+    ) {
+        let mut replayed = stub_position_long.events[0].clone();
+        replayed.event_id = uuid4();
+        let mut malformed = replayed.clone();
+        malformed.event_id = uuid4();
+        malformed.last_px.precision = u8::MAX;
+        stub_position_long.replay_events = vec![
+            PositionReplayEvent::Filled(replayed),
+            PositionReplayEvent::Filled(malformed),
+        ]
+        .into();
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            stub_position_long.purge_events_for_order(ClientOrderId::new("O-ABSENT"))
+        }));
+
+        assert!(result.is_err());
     }
 
     #[rstest]
@@ -10872,11 +11027,11 @@ mod tests {
             None,
             None,
             None,
-            Some(UnixNanos::from(2_000u64)),
+            Some(UnixNanos::from(2_000_u64)),
             None,
         );
         let mut position = Position::new(&audusd_sim, fill1.into());
-        assert_eq!(position.ts_opened, UnixNanos::from(2_000u64));
+        assert_eq!(position.ts_opened, UnixNanos::from(2_000_u64));
 
         // Second fill at ts=1000 (earlier than position open)
         let fill2 = TestOrderEventStubs::filled(
@@ -10888,13 +11043,13 @@ mod tests {
             None,
             None,
             None,
-            Some(UnixNanos::from(1_000u64)),
+            Some(UnixNanos::from(1_000_u64)),
             None,
         );
 
         // Should not panic; ts_opened and opening_order_id stay unchanged
         position.apply(&fill2.into());
-        assert_eq!(position.ts_opened, UnixNanos::from(2_000u64));
+        assert_eq!(position.ts_opened, UnixNanos::from(2_000_u64));
         assert_eq!(position.opening_order_id, order1.client_order_id());
         assert_eq!(position.events.len(), 2);
     }
@@ -10921,7 +11076,7 @@ mod tests {
             None,
             None,
             None,
-            Some(UnixNanos::from(2_000u64)),
+            Some(UnixNanos::from(2_000_u64)),
             None,
         );
         let closing_fill = TestOrderEventStubs::filled(
@@ -10933,7 +11088,7 @@ mod tests {
             None,
             None,
             None,
-            Some(UnixNanos::from(1_000u64)),
+            Some(UnixNanos::from(1_000_u64)),
             None,
         );
         let mut position = Position::new(&audusd_sim, opening_fill.into());
@@ -10941,8 +11096,8 @@ mod tests {
         position.apply(&closing_fill.into());
 
         assert_eq!(position.side, PositionSide::Flat);
-        assert_eq!(position.ts_opened, UnixNanos::from(2_000u64));
-        assert_eq!(position.ts_closed, Some(UnixNanos::from(1_000u64)));
+        assert_eq!(position.ts_opened, UnixNanos::from(2_000_u64));
+        assert_eq!(position.ts_closed, Some(UnixNanos::from(1_000_u64)));
         assert_eq!(position.duration_ns, DurationNanos::default());
         assert_eq!(
             position.closing_order_id,
@@ -11040,7 +11195,7 @@ mod tests {
 
     #[rstest]
     fn test_fold_net_position_single_long() {
-        let legs = [(dec!(100), dec!(1.5), 1u64)];
+        let legs = [(dec!(100), dec!(1.5), 1_u64)];
         let (net_qty, net_px) = fold_net_position(&legs);
         assert_eq!(net_qty, dec!(100));
         assert_eq!(net_px, dec!(1.5));
@@ -11048,7 +11203,7 @@ mod tests {
 
     #[rstest]
     fn test_fold_net_position_single_short() {
-        let legs = [(dec!(-100), dec!(1.5), 1u64)];
+        let legs = [(dec!(-100), dec!(1.5), 1_u64)];
         let (net_qty, net_px) = fold_net_position(&legs);
         assert_eq!(net_qty, dec!(-100));
         assert_eq!(net_px, dec!(1.5));
@@ -11057,7 +11212,7 @@ mod tests {
     #[rstest]
     fn test_fold_net_position_same_side_weighted_average() {
         // Long 100 @ 1.00, long 200 @ 0.50 -> net 300 @ 0.6667 (rounded weighted avg).
-        let legs = [(dec!(100), dec!(1.0), 1u64), (dec!(200), dec!(0.5), 2u64)];
+        let legs = [(dec!(100), dec!(1.0), 1_u64), (dec!(200), dec!(0.5), 2_u64)];
         let (net_qty, net_px) = fold_net_position(&legs);
         assert_eq!(net_qty, dec!(300));
         // (100 * 1.0 + 200 * 0.5) / 300 = 200/300 = 0.6666...
@@ -11068,8 +11223,8 @@ mod tests {
     fn test_fold_net_position_partial_close_preserves_avg() {
         // Long 300 @ 0.80, short 100 @ 1.00 -> net long 200 @ 0.80 (short closes part of long).
         let legs = [
-            (dec!(300), dec!(0.80), 1u64),
-            (dec!(-100), dec!(1.00), 2u64),
+            (dec!(300), dec!(0.80), 1_u64),
+            (dec!(-100), dec!(1.00), 2_u64),
         ];
         let (net_qty, net_px) = fold_net_position(&legs);
         assert_eq!(net_qty, dec!(200));
@@ -11078,7 +11233,11 @@ mod tests {
 
     #[rstest]
     fn test_fold_net_position_full_close() {
-        let legs = [(dec!(100), dec!(1.0), 1u64), (dec!(-100), dec!(2.0), 2u64)];
+        let legs = [
+            (dec!(100), dec!(1.0), 1_u64),
+            (dec!(-100), dec!(2.0), 2_u64),
+        ];
+
         let (net_qty, net_px) = fold_net_position(&legs);
         assert_eq!(net_qty, Decimal::ZERO);
         assert_eq!(net_px, Decimal::ZERO);
@@ -11088,9 +11247,9 @@ mod tests {
     fn test_fold_net_position_single_flip_uses_flipping_price() {
         // L100@1, S50@2 partial-closes to L50@1, S100@3 flips to S50 @ 3
         let legs = [
-            (dec!(100), dec!(1.00), 1u64),
-            (dec!(-50), dec!(2.00), 2u64),
-            (dec!(-100), dec!(3.00), 3u64),
+            (dec!(100), dec!(1.00), 1_u64),
+            (dec!(-50), dec!(2.00), 2_u64),
+            (dec!(-100), dec!(3.00), 3_u64),
         ];
         let (net_qty, net_px) = fold_net_position(&legs);
         assert_eq!(net_qty, dec!(-50));
@@ -11101,9 +11260,9 @@ mod tests {
     fn test_fold_net_position_double_flip() {
         // L50, S100 flips to S50@2, B100 flips to L50@3
         let legs = [
-            (dec!(50), dec!(1.00), 1u64),
-            (dec!(-100), dec!(2.00), 2u64),
-            (dec!(100), dec!(3.00), 3u64),
+            (dec!(50), dec!(1.00), 1_u64),
+            (dec!(-100), dec!(2.00), 2_u64),
+            (dec!(100), dec!(3.00), 3_u64),
         ];
         let (net_qty, net_px) = fold_net_position(&legs);
         assert_eq!(net_qty, dec!(50));
@@ -11114,9 +11273,9 @@ mod tests {
     fn test_fold_net_position_zero_quantity_legs_skipped() {
         // Zero-qty legs are filtered out (closed positions have signed_qty == 0)
         let legs = [
-            (dec!(100), dec!(1.0), 1u64),
-            (Decimal::ZERO, dec!(99.0), 2u64),
-            (dec!(50), dec!(2.0), 3u64),
+            (dec!(100), dec!(1.0), 1_u64),
+            (Decimal::ZERO, dec!(99.0), 2_u64),
+            (dec!(50), dec!(2.0), 3_u64),
         ];
         let (net_qty, net_px) = fold_net_position(&legs);
         assert_eq!(net_qty, dec!(150));
@@ -11127,8 +11286,8 @@ mod tests {
     #[rstest]
     fn test_fold_net_position_stable_sort_preserves_input_order_for_equal_ts() {
         // Caller owns tie-breaking; this pins the input-order contract for equal-ts legs
-        let leg_a = (dec!(100), dec!(1.00), 1u64);
-        let leg_b = (dec!(-100), dec!(2.00), 1u64);
+        let leg_a = (dec!(100), dec!(1.00), 1_u64);
+        let leg_b = (dec!(-100), dec!(2.00), 1_u64);
 
         let ab = [leg_a, leg_b];
         let ba = [leg_b, leg_a];
@@ -11139,8 +11298,8 @@ mod tests {
         assert_eq!(fold_net_position(&ba), (Decimal::ZERO, Decimal::ZERO));
 
         // Same-ts legs that do NOT fully cancel: input order picks the surviving avg
-        let leg_c = (dec!(150), dec!(1.00), 1u64);
-        let leg_d = (dec!(-100), dec!(2.00), 1u64);
+        let leg_c = (dec!(150), dec!(1.00), 1_u64);
+        let leg_d = (dec!(-100), dec!(2.00), 1_u64);
         let cd = [leg_c, leg_d];
         let dc = [leg_d, leg_c];
         // c-then-d: L150@1, S100@2 -> long 50 @ 1
@@ -11153,9 +11312,9 @@ mod tests {
     fn test_fold_net_position_close_then_reopen() {
         // A leg after a full close opens fresh (new net, new avg)
         let legs = [
-            (dec!(100), dec!(1.00), 1u64),
-            (dec!(-100), dec!(1.50), 2u64),
-            (dec!(50), dec!(3.00), 3u64),
+            (dec!(100), dec!(1.00), 1_u64),
+            (dec!(-100), dec!(1.50), 2_u64),
+            (dec!(50), dec!(3.00), 3_u64),
         ];
         let (net_qty, net_px) = fold_net_position(&legs);
         assert_eq!(net_qty, dec!(50));
@@ -11166,14 +11325,14 @@ mod tests {
     fn test_fold_net_position_orders_by_ts_opened() {
         // Sorted vs shuffled input must fold to the same result.
         let in_order = [
-            (dec!(100), dec!(1.00), 1u64),
-            (dec!(-50), dec!(2.00), 2u64),
-            (dec!(-100), dec!(3.00), 3u64),
+            (dec!(100), dec!(1.00), 1_u64),
+            (dec!(-50), dec!(2.00), 2_u64),
+            (dec!(-100), dec!(3.00), 3_u64),
         ];
         let shuffled = [
-            (dec!(-100), dec!(3.00), 3u64),
-            (dec!(100), dec!(1.00), 1u64),
-            (dec!(-50), dec!(2.00), 2u64),
+            (dec!(-100), dec!(3.00), 3_u64),
+            (dec!(100), dec!(1.00), 1_u64),
+            (dec!(-50), dec!(2.00), 2_u64),
         ];
         assert_eq!(fold_net_position(&in_order), fold_net_position(&shuffled));
     }
@@ -11244,9 +11403,9 @@ mod tests {
             fills in proptest::collection::vec(
                 (
                     prop_oneof![Just(OrderSide::Buy), Just(OrderSide::Sell)],
-                    1u32..1_000u32,
-                    1u32..100u32,
-                    0u64..1_000_000u64,
+                    1_u32..1_000_u32,
+                    1_u32..100_u32,
+                    0_u64..1_000_000_u64,
                 ),
                 1..6,
             )
