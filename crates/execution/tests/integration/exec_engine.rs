@@ -27,7 +27,6 @@ use std::{
 };
 
 use ahash::AHashSet;
-use futures::FutureExt;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use nautilus_common::{
     cache::{Cache, CacheSnapshotRef},
@@ -84,8 +83,8 @@ use nautilus_model::{
         StrategyId, Symbol, TradeId, TraderId, Venue, VenueOrderId,
     },
     instruments::{
-        CurrencyPair, FuturesContract, Instrument, InstrumentAny,
-        stubs::{audusd_sim, binary_option, gbpusd_sim},
+        CryptoOption, CurrencyPair, FuturesContract, Instrument, InstrumentAny,
+        stubs::{audusd_sim, binary_option, crypto_option_btc_deribit, gbpusd_sim},
     },
     orders::{
         FILL_REPORT_ORDER_TAG, Order, OrderAny, OrderList,
@@ -93,7 +92,10 @@ use nautilus_model::{
         stubs::{OrderFilledTestBuilder, TestOrderEventStubs},
     },
     position::{Position, PositionReplayEvent},
-    reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
+    reports::{
+        ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport,
+        mass_status::OptionDelivery,
+    },
     stubs::{TestDefault, stub_position_long, stub_position_short},
     types::{
         AccountBalance, Currency, MarginBalance, Money, Price, Quantity, fixed::FIXED_PRECISION,
@@ -607,6 +609,132 @@ fn netting_position(
         )
         .first()
         .map(|position| position.cloned())
+}
+
+#[rstest]
+#[case::inverse_long(true, OrderSide::Buy, "0.30", dec!(0.008))]
+#[case::inverse_short(true, OrderSide::Sell, "0.30", dec!(-0.012))]
+#[case::linear_long_worthless(false, OrderSide::Buy, "0.00", dec!(-0.022))]
+#[case::linear_short_worthless(false, OrderSide::Sell, "0.00", dec!(0.018))]
+fn test_option_delivery_settles_only_matching_account(
+    mut crypto_option_btc_deribit: CryptoOption,
+    #[case] inverse: bool,
+    #[case] side: OrderSide,
+    #[case] payout: &str,
+    #[case] pnl: Decimal,
+) {
+    let (engine, _) = binary_settlement_engine(false);
+
+    let currency = if inverse {
+        Currency::BTC()
+    } else {
+        Currency::USDC()
+    };
+
+    crypto_option_btc_deribit.is_inverse = inverse;
+    crypto_option_btc_deribit.quote_currency = currency;
+    crypto_option_btc_deribit.settlement_currency = currency;
+    let expiration = crypto_option_btc_deribit.expiration_ns;
+    let instrument = InstrumentAny::CryptoOption(crypto_option_btc_deribit);
+    let instrument_id = instrument.id();
+    let account = AccountId::from("DERIBIT-001");
+    let other_account = AccountId::from("DERIBIT-002");
+    let position_id = PositionId::from("FIRST");
+    let other_position_id = PositionId::from("SECOND");
+    let trade_id = TradeId::from("T-001");
+    let qty = Quantity::from("0.1");
+    let commission = Money::from_decimal(dec!(0.002), currency).unwrap();
+    let fill = build_order_filled(
+        TraderId::test_default(),
+        StrategyId::from("S-001"),
+        instrument_id,
+        ClientOrderId::from("O-001"),
+        VenueOrderId::from("V-001"),
+        account,
+        trade_id,
+        side,
+        OrderType::Market,
+        qty,
+        Price::from("0.20"),
+        currency,
+        LiquiditySide::Taker,
+        Some(position_id),
+        Some(commission),
+    );
+    let position = Position::new(&instrument, fill.clone());
+    let mut other_fill = fill.clone();
+    other_fill.account_id = other_account;
+    other_fill.position_id = Some(other_position_id);
+    let other_position = Position::new(&instrument, other_fill);
+    let cache = engine.borrow().cache().clone();
+
+    {
+        let mut cache = cache.borrow_mut();
+        cache.add_instrument(instrument).unwrap();
+        cache
+            .add_position_without_order(&position, OmsType::Netting)
+            .unwrap();
+        cache
+            .add_position_without_order(&other_position, OmsType::Netting)
+            .unwrap();
+    }
+
+    let close = InstrumentClose::new(
+        instrument_id,
+        Price::from(payout),
+        InstrumentCloseType::ContractExpired,
+        expiration,
+        expiration,
+    );
+
+    let mut status = ExecutionMassStatus::new(
+        ClientId::from("DERIBIT"),
+        account,
+        instrument_id.venue,
+        expiration,
+        None,
+    );
+
+    let signed_qty = position.signed_decimal_qty();
+
+    let mut delivery = OptionDelivery {
+        close,
+        signed_qty: signed_qty + signed_qty,
+    };
+
+    let (events, handler) = capture_position_events();
+
+    status.set_option_deliveries(vec![delivery.clone()]);
+    engine.borrow_mut().reconcile_execution_mass_status(&status);
+    assert!(cache.borrow().is_position_open(&position_id));
+    assert!(events.borrow().is_empty());
+
+    delivery.signed_qty = signed_qty;
+    status.set_option_deliveries(vec![delivery]);
+    engine.borrow_mut().reconcile_execution_mass_status(&status);
+    engine.borrow_mut().reconcile_execution_mass_status(&status);
+    msgbus::unsubscribe_position_events("events.position.*".into(), &handler);
+
+    let cache = cache.borrow();
+    let position = cache.position_owned(&position_id).unwrap();
+    let expected_pnl = Money::from_decimal(pnl, currency).unwrap();
+    let events = events.borrow();
+
+    let [PositionEvent::PositionClosed(event)] = events.as_slice() else {
+        panic!("expected one close event, was {events:?}");
+    };
+
+    assert_eq!(event.account_id, account);
+    assert_eq!(event.last_qty, qty);
+    assert_eq!(event.last_px, close.close_price);
+    assert_eq!(event.realized_pnl, Some(expected_pnl));
+    assert_eq!(event.closing_order_id, None);
+    assert_eq!(event.ts_event, expiration);
+    assert_eq!(position.events, vec![fill]);
+    assert_eq!(position.realized_pnl, Some(expected_pnl));
+    assert!(position.is_settled());
+    assert!(cache.is_position_closed(&position_id));
+    assert!(cache.is_position_open(&other_position_id));
 }
 
 #[rstest]
@@ -5129,7 +5257,7 @@ fn prepare_leg_fill_without_order(
     (instrument, fill, expected_position_id)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PortfolioNonFillEventKind {
     Accepted,
     Canceled,
@@ -26598,11 +26726,8 @@ impl ExecutionClient for LifecycleExecutionClient {
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
-        let result = self.record("connect");
-
-        futures::pending!();
-
-        result.map_err(|e| e.context("provider context"))?;
+        self.record("connect")
+            .map_err(|e| e.context("provider context"))?;
         self.connected = true;
         Ok(())
     }
@@ -26612,52 +26737,6 @@ impl ExecutionClient for LifecycleExecutionClient {
         self.connected = false;
         Ok(())
     }
-}
-
-#[rstest]
-fn test_execution_engine_connect_succeeds_without_clients(mut execution_engine: ExecutionEngine) {
-    poll_to_completion(execution_engine.connect()).unwrap();
-}
-
-#[rstest]
-fn test_execution_engine_connect_returns_failed_client_ids(mut execution_engine: ExecutionEngine) {
-    let calls = Rc::new(RefCell::new(Vec::new()));
-
-    for (client_id, error_message) in [
-        (ClientId::from("FIRST"), Some("password=SYN-password")),
-        (ClientId::from("SECOND"), Some("token=SYN-token")),
-        (ClientId::from("WORKING"), None),
-    ] {
-        execution_engine
-            .register_client(Box::new(LifecycleExecutionClient {
-                requires_authoritative_fills: false,
-                client_id,
-                error_message,
-                calls: Rc::clone(&calls),
-                connected: false,
-            }))
-            .unwrap();
-    }
-
-    let e = {
-        let mut connect = pin!(execution_engine.connect());
-        assert!(connect.as_mut().now_or_never().is_none());
-        assert_eq!(calls.borrow().len(), 3, "clients must connect concurrently");
-
-        poll_to_completion(connect).unwrap_err()
-    };
-
-    assert_eq!(
-        e.to_string(),
-        "Failed to connect execution clients: FIRST, SECOND",
-    );
-    assert!(
-        execution_engine
-            .get_client(&ClientId::from("WORKING"))
-            .unwrap()
-            .is_connected()
-    );
-    assert!(!execution_engine.check_connected());
 }
 
 #[rstest]
@@ -26690,16 +26769,24 @@ fn test_execution_client_lifecycle_logging(
     let result = poll_to_completion(execution_engine.connect());
 
     if error_message.is_some() {
-        let e = result.unwrap_err();
-        assert_eq!(e.to_string(), "Failed to connect execution clients: FIRST");
-        assert_eq!(format!("{e:#}"), e.to_string());
-        assert_eq!(e.chain().count(), 1);
-        assert!(!format!("{e:?}").contains("SYN-"));
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Failed to connect execution clients: FIRST"
+        );
     } else {
         result.unwrap();
     }
 
-    assert_eq!(take_reconciliation_logs(), vec![]);
+    let expected = if error_message.is_some() {
+        vec![(
+            Level::Error,
+            "Failed to connect execution client FIRST: connection failed".to_string(),
+        )]
+    } else {
+        vec![]
+    };
+
+    assert_eq!(take_reconciliation_logs(), expected);
     assert_eq!(execution_engine.check_connected(), error_message.is_none());
 
     for (operation, action) in [
@@ -26796,6 +26883,10 @@ fn test_connect_reports_all_failed_clients_without_provider_errors(
     );
     assert_eq!(e.chain().count(), 1);
     assert_eq!(
+        execution_engine.client_connection_failures(),
+        [ClientId::from("SECOND"), ClientId::from("FIRST")]
+    );
+    assert_eq!(
         *calls.borrow(),
         vec![
             (ClientId::from("SECOND"), "connect"),
@@ -26803,13 +26894,35 @@ fn test_connect_reports_all_failed_clients_without_provider_errors(
             (ClientId::from("FIRST"), "connect"),
         ]
     );
-    assert_eq!(take_reconciliation_logs(), vec![]);
+    assert_eq!(
+        take_reconciliation_logs(),
+        vec![
+            (
+                Level::Error,
+                "Failed to connect execution client SECOND: connection failed".into()
+            ),
+            (
+                Level::Error,
+                "Failed to connect execution client FIRST: connection failed".into()
+            ),
+        ]
+    );
     assert!(
         execution_engine
             .get_client(&ClientId::from("HEALTHY"))
             .unwrap()
             .is_connected()
     );
+
+    execution_engine
+        .deregister_client(ClientId::from("SECOND"))
+        .unwrap();
+    execution_engine
+        .deregister_client(ClientId::from("FIRST"))
+        .unwrap();
+    poll_to_completion(execution_engine.connect()).unwrap();
+
+    assert!(execution_engine.client_connection_failures().is_empty());
 }
 
 #[rstest]

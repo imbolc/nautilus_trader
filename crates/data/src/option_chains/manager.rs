@@ -538,8 +538,8 @@ impl OptionChainManager {
 
     /// Adds a dynamically discovered instrument to this option chain.
     ///
-    /// Activates in-range instruments and defers their subscriptions if no client is supplied.
-    /// Delta ranges rebalance discovery subscriptions when a listing changes the candidate set.
+    /// Activates in-range instruments. Delta ranges rebalance discovery
+    /// subscriptions when a listing changes the candidate set.
     /// Returns `true` if the instrument was newly inserted.
     pub fn add_instrument(
         &mut self,
@@ -557,11 +557,7 @@ impl OptionChainManager {
             self.rebalance_after_catalog_change();
         } else if self.aggregator.active_ids().contains(&instrument_id) {
             self.register_handlers_for_instrument(instrument_id);
-            if client.is_none() {
-                self.push_subscribe_commands(instrument_id);
-            } else {
-                self.forward_client_subscriptions(client, &[instrument_id]);
-            }
+            self.forward_client_subscriptions(client, &[instrument_id]);
         }
 
         log::info!(

@@ -41,10 +41,7 @@ impl DataEngine {
     /// Returns the count of pending option-chain bootstrap requests.
     #[must_use]
     pub fn pending_option_chain_request_count(&self) -> usize {
-        self.pending_option_chain_requests
-            .values()
-            .filter(|pending| pending.deadline_ns.is_some())
-            .count()
+        self.pending_option_chain_requests.len()
     }
 
     pub(super) fn retain_external_option_chain(
@@ -80,10 +77,6 @@ impl DataEngine {
                     .command
                     .into_unsubscribe(UUID4::new(), command.ts_init, Some(owner_id));
             publish_external_data_command(previous_key.0, &unsubscribe);
-        }
-
-        if self.is_stopped {
-            return false;
         }
 
         self.subscriptions_external
@@ -185,12 +178,8 @@ impl DataEngine {
                 continue;
             }
 
-            let client = if self.is_stopped {
-                None
-            } else {
-                manager.client_id().and_then(|id| self.clients.get_mut(&id))
-            };
-
+            let client_id = manager.client_id();
+            let client = client_id.and_then(|client_id| self.clients.get_mut(&client_id));
             if manager.add_instrument(instrument.id(), strike, kind, client, &clock) {
                 self.option_chain_instrument_index
                     .insert(instrument.id(), series_id);
@@ -344,14 +333,13 @@ impl DataEngine {
             ids.iter()
                 .any(|id| self.option_chain_instruments_expired.contains(id))
         });
-        let retain_only = self.is_stopped || retired;
 
         let Some(client) = self.get_client(command.client_id(), command.venue()) else {
             return;
         };
 
-        if retain_only {
-            // Retain ownership for restart or for the release queued by teardown
+        if retired {
+            // Match the release already queued by teardown without subscribing on the wire
             client.retain_intent(&command);
         } else {
             client.execute_subscribe_intent(command);
@@ -469,7 +457,7 @@ impl DataEngine {
                 request_id,
                 PendingOptionChainRequest {
                     command,
-                    deadline_ns: Some(deadline_ns),
+                    deadline_ns,
                     greeks_convention,
                 },
             );
@@ -505,7 +493,7 @@ impl DataEngine {
         let Some(deadline_ns) = self
             .pending_option_chain_requests
             .values()
-            .filter_map(|pending| pending.deadline_ns)
+            .map(|pending| pending.deadline_ns)
             .min()
         else {
             self.clock
@@ -559,53 +547,19 @@ impl DataEngine {
         self.clock
             .borrow_mut()
             .cancel_timer(OPTION_CHAIN_REFERENCE_PRICE_TIMEOUT_TIMER);
-        let mut pending: Vec<PendingOptionChainRequest> = self
-            .pending_option_chain_requests
-            .extract_if(.., |_, pending| pending.deadline_ns.is_some())
-            .map(|(request_id, pending)| {
-                self.inflight_requests.remove(&request_id);
-                pending
-            })
-            .collect();
+
+        let mut pending: Vec<PendingOptionChainRequest> =
+            mem::take(&mut self.pending_option_chain_requests)
+                .into_iter()
+                .map(|(request_id, pending)| {
+                    self.inflight_requests.remove(&request_id);
+                    pending
+                })
+                .collect();
 
         pending.sort_by_key(|pending| pending.command.series_id);
         for pending in pending {
             self.create_option_chain_manager_with_greeks_bootstrap(pending);
-        }
-    }
-
-    pub(super) fn suspend_option_chain_requests(&mut self) {
-        for (request_id, pending) in &mut self.pending_option_chain_requests {
-            pending.deadline_ns = None;
-            self.inflight_requests.remove(request_id);
-        }
-
-        self.maintain_option_chain_reference_price_timeout();
-    }
-
-    pub(super) fn resume_option_chain_requests(&mut self) {
-        if self.is_stopped {
-            return;
-        }
-
-        let pending: Vec<_> = self
-            .pending_option_chain_requests
-            .extract_if(.., |_, pending| pending.deadline_ns.is_none())
-            .collect();
-
-        for (request_id, pending) in pending {
-            if self
-                .get_client(
-                    pending.command.client_id.as_ref(),
-                    Some(&pending.command.series_id.venue),
-                )
-                .is_some_and(|client| client.is_connected())
-            {
-                self.subscribe_option_chain(&pending.command, pending.greeks_convention);
-            } else {
-                self.pending_option_chain_requests
-                    .insert(request_id, pending);
-            }
         }
     }
 
@@ -641,10 +595,7 @@ impl DataEngine {
             .pending_option_chain_requests
             .iter()
             .filter_map(|(request_id, pending)| {
-                pending
-                    .deadline_ns
-                    .is_some_and(|deadline_ns| deadline_ns <= now_ns)
-                    .then_some((pending.command.series_id, *request_id))
+                (pending.deadline_ns <= now_ns).then_some((pending.command.series_id, *request_id))
             })
             .collect();
 
@@ -1037,11 +988,7 @@ impl DataEngine {
         correlation_id: &UUID4,
         resp: &OptionChainReferencePriceResponse,
     ) {
-        let Some(pending) = self
-            .pending_option_chain_requests
-            .get(correlation_id)
-            .filter(|pending| pending.deadline_ns.is_some())
-        else {
+        let Some(pending) = self.pending_option_chain_requests.get(correlation_id) else {
             log::debug!(
                 "No pending option chain request for correlation_id={correlation_id}, ignoring"
             );
@@ -1108,8 +1055,7 @@ impl OptionChainBootstrapper {
 #[derive(Debug)]
 pub(super) struct PendingOptionChainRequest {
     command: SubscribeOptionChain,
-    // Suspended subscriptions retain intent without an active request or timeout
-    deadline_ns: Option<UnixNanos>,
+    deadline_ns: UnixNanos,
     greeks_convention: GreeksConvention,
 }
 
@@ -1240,7 +1186,7 @@ mod tests {
             request_id,
             PendingOptionChainRequest {
                 command,
-                deadline_ns: Some(UnixNanos::default()),
+                deadline_ns: UnixNanos::default(),
                 greeks_convention: GreeksConvention::BlackScholes,
             },
         );

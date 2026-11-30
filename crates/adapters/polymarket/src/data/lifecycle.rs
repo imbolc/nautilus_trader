@@ -1008,7 +1008,6 @@ mod tests {
             .request_recovery_if_subscribed(
                 &client.subscriptions.active_delta_subs,
                 instrument_id,
-                None,
                 Instant::now(),
             );
         client
@@ -1064,7 +1063,6 @@ mod tests {
             .request_recovery_if_subscribed(
                 &client.subscriptions.active_delta_subs,
                 instrument_id,
-                None,
                 Instant::now(),
             );
         client

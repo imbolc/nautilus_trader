@@ -61,7 +61,7 @@ impl ClientConfig for PolymarketDataClientConfig {
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.polymarket")
 )]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PolymarketDataClientFactory;
 
 impl DataClientFactory for PolymarketDataClientFactory {
@@ -121,8 +121,7 @@ impl PolymarketDataClientFactory {
                 max_elapsed_ms: Some(300_000),
             },
             proxy_url.clone(),
-        )?
-        .with_http_retry_config(polymarket_config.retry_config());
+        )?;
 
         let clob_public_client = PolymarketClobPublicClient::new_with_proxy(
             polymarket_config.base_url_http.clone(),
@@ -177,7 +176,7 @@ impl ClientConfig for PolymarketExecutionClientConfig {
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.polymarket")
 )]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PolymarketExecutionClientFactory;
 
 impl ExecutionClientFactory for PolymarketExecutionClientFactory {
@@ -230,14 +229,8 @@ impl ExecutionClientFactory for PolymarketExecutionClientFactory {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        cell::RefCell,
-        rc::Rc,
-        sync::atomic::{AtomicUsize, Ordering},
-        time::Duration,
-    };
+    use std::{cell::RefCell, rc::Rc, time::Duration};
 
-    use axum::{Json, Router, http::StatusCode, routing::get};
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
     use nautilus_common::{
         cache::Cache,
@@ -251,10 +244,7 @@ mod tests {
     use rstest::rstest;
 
     use super::{proxy::spawn_rejecting_proxy, *};
-    use crate::{
-        config::{PolymarketDataClientConfig, PolymarketExecutionClientConfig},
-        http::error::Error,
-    };
+    use crate::config::{PolymarketDataClientConfig, PolymarketExecutionClientConfig};
 
     #[derive(Debug)]
     struct WrongConfig;
@@ -280,98 +270,6 @@ mod tests {
             .as_any()
             .downcast_ref::<PolymarketDataClientConfig>();
         assert!(downcasted.is_some());
-    }
-
-    #[rstest]
-    #[case(0)]
-    #[case(1)]
-    #[tokio::test]
-    async fn data_factory_uses_configured_gamma_retries(#[case] max_retries: u32) {
-        let requests = Arc::new(AtomicUsize::new(0));
-        let count = Arc::clone(&requests);
-        let router = Router::new().route(
-            "/tags",
-            get(move || {
-                count.fetch_add(1, Ordering::Relaxed);
-                async { StatusCode::SERVICE_UNAVAILABLE }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let (data_tx, _data_rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
-        replace_data_event_sender(data_tx);
-        let config = PolymarketDataClientConfig {
-            base_url_gamma: Some(format!("http://{addr}")),
-            api_key: Some("fixture-key".into()),
-            api_secret: Some("Zml4dHVyZQ==".into()),
-            passphrase: Some("fixture-passphrase".into()),
-            max_retries,
-            retry_delay_initial_ms: 1,
-            retry_delay_max_ms: 1,
-            ..PolymarketDataClientConfig::default()
-        };
-        let client = PolymarketDataClientFactory::create_client(POLYMARKET, &config).unwrap();
-
-        let error = client
-            .provider()
-            .http_client()
-            .request_tags()
-            .await
-            .unwrap_err();
-
-        assert!(matches!(
-            error.downcast_ref::<Error>(),
-            Some(Error::Http { status: 503, .. })
-        ));
-        assert_eq!(requests.load(Ordering::Relaxed), max_retries as usize + 1);
-        server.abort();
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn data_factory_preserves_configured_gamma_timeout() {
-        let started = Arc::new(tokio::sync::Notify::new());
-        let received = Arc::clone(&started);
-        let router = Router::new().route(
-            "/tags",
-            get(move || {
-                let received = Arc::clone(&received);
-                async move {
-                    received.notify_one();
-                    tokio::time::sleep(Duration::from_secs(70)).await;
-                    Json(Vec::<String>::new())
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let (data_tx, _data_rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
-        replace_data_event_sender(data_tx);
-        let config = PolymarketDataClientConfig {
-            base_url_gamma: Some(format!("http://{addr}")),
-            api_key: Some("fixture-key".into()),
-            api_secret: Some("Zml4dHVyZQ==".into()),
-            passphrase: Some("fixture-passphrase".into()),
-            http_timeout_secs: 90,
-            max_retries: 0,
-            ..PolymarketDataClientConfig::default()
-        };
-        let client = PolymarketDataClientFactory::create_client(POLYMARKET, &config).unwrap();
-        let http_client = client.provider().http_client().clone();
-        let request = tokio::spawn(async move { http_client.request_tags().await });
-        started.notified().await;
-
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(61)).await;
-        tokio::task::yield_now().await;
-        assert!(!request.is_finished());
-        tokio::time::advance(Duration::from_secs(9)).await;
-        tokio::time::resume();
-
-        assert!(request.await.unwrap().unwrap().is_empty());
-        server.abort();
     }
 
     #[rstest]

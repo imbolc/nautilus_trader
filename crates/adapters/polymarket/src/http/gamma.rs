@@ -30,25 +30,28 @@
 use std::{collections::HashMap, future::Future, result::Result as StdResult, sync::Arc};
 
 use ahash::{AHashMap, AHashSet};
+use jiff::Timestamp;
+use nautilus_common::live::dst;
 use nautilus_core::{
     UnixNanos,
     time::{AtomicTime, get_atomic_clock_realtime},
 };
 use nautilus_model::instruments::InstrumentAny;
 use nautilus_network::{
-    http::{HttpClient, HttpClientError, HttpResponse, Method, create_standard_nautilus_headers},
-    retry::{RetryConfig, RetryManager},
+    http::{
+        HttpClient, HttpClientError, HttpResponse, Method, create_standard_nautilus_headers,
+        parse_retry_after,
+    },
+    retry::{RetryConfig, RetryError, RetryManager},
     websocket::proxy::ProxyUrl,
 };
+use parking_lot::Mutex;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, value::RawValue};
 
 use crate::{
-    common::{
-        consts::MARKET_VERSION_V2, parse::validate_data_market_version, retry::http_retry_config,
-        urls::gamma_api_url,
-    },
+    common::{consts::MARKET_VERSION_V2, parse::validate_data_market_version, urls::gamma_api_url},
     filters::set_market_closed,
     http::{
         error::{Error, Result, decode_response},
@@ -66,7 +69,7 @@ use crate::{
 const GAMMA_MARKETS_KEYSET_PAGE_LIMIT: u32 = 100;
 const GAMMA_EVENTS_KEYSET_PAGE_LIMIT: u32 = 500;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GammaStop {
     CallerCapped,
 }
@@ -77,7 +80,7 @@ enum GammaStop {
 /// Retries transient failures per request. No authentication is required.
 /// Uses three retries with exponential backoff and a 180-second total budget.
 /// The configured HTTP timeout bounds each attempt.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PolymarketGammaRawHttpClient {
     client: HttpClient,
     base_url: String,
@@ -117,7 +120,12 @@ impl PolymarketGammaRawHttpClient {
                 .unwrap_or_else(|| gamma_api_url().to_string())
                 .trim_end_matches('/')
                 .to_string(),
-            retry_manager: Arc::new(RetryManager::new(http_retry_config())),
+            retry_manager: Arc::new(RetryManager::new(RetryConfig {
+                jitter_ms: 1_000,
+                operation_timeout_ms: None,
+                max_elapsed_ms: Some(180_000),
+                ..RetryConfig::default()
+            })),
             limit_tracked_refresh: false,
         })
     }
@@ -165,6 +173,8 @@ impl PolymarketGammaRawHttpClient {
         F: FnMut() -> Fut,
         Fut: Future<Output = StdResult<HttpResponse, HttpClientError>>,
     {
+        let retry_after = Mutex::new(None);
+
         // Bound the layout of retry futures nested in instrument discovery
         Box::pin(
             self.retry_manager
@@ -173,18 +183,31 @@ impl PolymarketGammaRawHttpClient {
                     || {
                         let response = request();
                         async {
+                            *retry_after.lock() = None;
+
                             if self.limit_tracked_refresh {
                                 self.client.await_rate_limits(Some(&["gamma".into()])).await;
                             }
 
                             let response = response.await.map_err(Error::from_http_client)?;
+                            *retry_after.lock() = response
+                                .headers
+                                .get(HEADER_RETRY_AFTER)
+                                .and_then(|value| parse_retry_after(value, Timestamp::now()))
+                                .filter(|delay| {
+                                    dst::time::Instant::now().checked_add(*delay).is_some()
+                                });
                             decode_response(&response)
                         }
                     },
                     Error::is_retryable,
-                    Error::from_retry_error,
+                    |e| match e {
+                        RetryError::OperationTimeout { .. } => Error::Timeout,
+                        RetryError::InvalidConfiguration { message } => Error::bad_request(message),
+                        e => Error::transport(e.to_string()),
+                    },
                 )
-                .retry_delay(&Error::retry_after)
+                .retry_delay(&|_| *retry_after.lock())
                 .execute(),
         )
         .await
@@ -499,7 +522,7 @@ pub(crate) fn flatten_event_markets(events: Vec<GammaEvent>) -> Vec<GammaMarket>
 /// Wraps [`PolymarketGammaRawHttpClient`] with instrument parsing: fetch from
 /// the Gamma API and parse into Nautilus types. Stateless with respect to
 /// instrument storage; caching is handled by the instrument provider.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PolymarketGammaHttpClient {
     inner: Arc<PolymarketGammaRawHttpClient>,
     clock: &'static AtomicTime,
@@ -549,13 +572,6 @@ impl PolymarketGammaHttpClient {
             clock: get_atomic_clock_realtime(),
             retry_manager: Arc::new(RetryManager::new(retry_config)),
         })
-    }
-
-    /// Returns this client with the given HTTP retry policy, independently of indexing retries.
-    #[must_use]
-    pub fn with_http_retry_config(mut self, retry_config: RetryConfig) -> Self {
-        Arc::make_mut(&mut self.inner).retry_manager = Arc::new(RetryManager::new(retry_config));
-        self
     }
 
     pub(crate) fn retry_manager(&self) -> &RetryManager<Error> {

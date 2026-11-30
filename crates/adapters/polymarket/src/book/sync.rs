@@ -39,7 +39,6 @@ use std::sync::{Arc, Weak};
 use ahash::{AHashMap, AHashSet};
 use dashmap::DashSet;
 use nautilus_common::live::dst::time::{Duration, Instant};
-use nautilus_core::UnixNanos;
 use nautilus_live::book::sync::BookSync;
 use nautilus_model::identifiers::InstrumentId;
 use parking_lot::Mutex;
@@ -52,8 +51,6 @@ struct Book {
     sync: Option<BookSync<PolymarketWsError>>,
     has_accepted_snapshot: bool,
     recovery: Weak<BookRecovery>,
-    // Only an accepted snapshot or an epoch reset clears this floor
-    ts_withheld: Option<UnixNanos>,
 }
 
 impl Book {
@@ -80,7 +77,7 @@ impl Book {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct BookSyncTracker {
     books: Arc<Mutex<AHashMap<InstrumentId, Book>>>,
 }
@@ -98,60 +95,35 @@ impl BookSyncTracker {
 
             book.sync = None;
             book.recovery = Weak::new();
-            book.ts_withheld = None;
             true
         });
     }
 
-    pub(crate) fn withheld_timestamp(&self, instrument_id: InstrumentId) -> Option<UnixNanos> {
-        self.books.lock().get(&instrument_id)?.ts_withheld
-    }
-
-    pub(crate) fn reset_timestamp(&self, instrument_id: InstrumentId) {
-        if let Some(book) = self.books.lock().get_mut(&instrument_id) {
-            book.ts_withheld = None;
-        }
-    }
-
-    /// Records an accepted snapshot with the timestamp it covers, including any matching update.
     pub(crate) fn record_snapshot_if_subscribed(
         &self,
         active_delta_subs: &DashSet<InstrumentId>,
         instrument_id: InstrumentId,
-        ts_covered: UnixNanos,
         now: Instant,
-    ) -> Result<bool, UnixNanos> {
+    ) -> bool {
         // Checked under the state lock: clearing paths drop the subscription
         // first, so a racing unsubscribe cannot land between this check and
         // the insert below. No subscription guard is held while acquiring this lock.
         let mut books = self.books.lock();
 
         if !active_delta_subs.contains(&instrument_id) {
-            return Ok(false);
+            return false;
         }
 
         let book = books.entry(instrument_id).or_default();
-        if let Some(floor) = book.ts_withheld
-            && ts_covered < floor
-        {
-            return Err(floor);
-        }
-
         let accepted = book.sync(now).accept_snapshot((), now);
         book.has_accepted_snapshot |= accepted;
-        book.ts_withheld = if accepted {
-            None
-        } else {
-            book.ts_withheld.max(Some(ts_covered))
-        };
-        Ok(accepted)
+        accepted
     }
 
     pub(crate) fn validate_incremental_if_subscribed(
         &self,
         active_delta_subs: &DashSet<InstrumentId>,
         instrument_id: InstrumentId,
-        ts_event: UnixNanos,
         now: Instant,
     ) -> BookSequenceOutcome {
         // Checked under the state lock, as in `record_snapshot_if_subscribed`.
@@ -161,14 +133,13 @@ impl BookSyncTracker {
             return BookSequenceOutcome::Suppress;
         }
 
-        validate_incremental(&mut books, instrument_id, ts_event, now)
+        validate_incremental(&mut books, instrument_id, now)
     }
 
     pub(crate) fn request_recovery_if_subscribed(
         &self,
         active_delta_subs: &DashSet<InstrumentId>,
         instrument_id: InstrumentId,
-        ts_event: Option<UnixNanos>,
         now: Instant,
     ) -> BookSequenceOutcome {
         // Checked under the state lock, as in `record_snapshot_if_subscribed`.
@@ -178,7 +149,7 @@ impl BookSyncTracker {
             return BookSequenceOutcome::Suppress;
         }
 
-        request_recovery(&mut books, instrument_id, ts_event, now)
+        request_recovery(&mut books, instrument_id, now)
     }
 
     /// Requests recovery for a book with no accepted snapshot, suppressing once a snapshot is
@@ -210,7 +181,6 @@ impl BookSyncTracker {
         &self,
         active_delta_subs: &DashSet<InstrumentId>,
         instrument_id: InstrumentId,
-        ts_event: Option<UnixNanos>,
         error: PolymarketWsError,
         now: Instant,
     ) -> BookSequenceOutcome {
@@ -221,8 +191,7 @@ impl BookSyncTracker {
             return BookSequenceOutcome::Suppress;
         }
 
-        let outcome = request_recovery(&mut books, instrument_id, ts_event, now);
-
+        let outcome = request_recovery(&mut books, instrument_id, now);
         if outcome == BookSequenceOutcome::Suppress
             && let Some(book) = books.get(&instrument_id)
         {
@@ -263,9 +232,11 @@ impl BookSyncTracker {
                 continue;
             }
 
-            let book = books.entry(*instrument_id).or_default();
-            book.sync(now).reset_on_reconnect();
-            book.ts_withheld = None;
+            books
+                .entry(*instrument_id)
+                .or_default()
+                .sync(now)
+                .reset_on_reconnect();
         }
     }
 
@@ -394,18 +365,14 @@ impl BookSyncTracker {
 fn validate_incremental(
     books: &mut AHashMap<InstrumentId, Book>,
     instrument_id: InstrumentId,
-    ts_event: UnixNanos,
     now: Instant,
 ) -> BookSequenceOutcome {
-    let book = books.entry(instrument_id).or_default();
-
-    if book.sync(now).advance((), now) {
+    let sync = books.entry(instrument_id).or_default().sync(now);
+    if sync.advance((), now) {
         return BookSequenceOutcome::Accept;
     }
 
-    book.ts_withheld = book.ts_withheld.max(Some(ts_event));
-    let outcome = book.sync(now).gap();
-
+    let outcome = sync.gap();
     if outcome == BookSequenceOutcome::Recover {
         log::warn!("Book update before snapshot for {instrument_id}; requesting a fresh snapshot");
     }
@@ -416,12 +383,9 @@ fn validate_incremental(
 fn request_recovery(
     books: &mut AHashMap<InstrumentId, Book>,
     instrument_id: InstrumentId,
-    ts_event: Option<UnixNanos>,
     now: Instant,
 ) -> BookSequenceOutcome {
-    let book = books.entry(instrument_id).or_default();
-    book.ts_withheld = book.ts_withheld.max(ts_event);
-    book.sync(now).gap()
+    books.entry(instrument_id).or_default().sync(now).gap()
 }
 
 #[cfg(test)]
@@ -429,24 +393,12 @@ mod tests {
     use ahash::AHashSet;
     use dashmap::DashSet;
     use nautilus_common::live::dst::time::{Duration, Instant};
-    use nautilus_core::UnixNanos;
     use nautilus_live::book::recovery::BookRecoveryOutcome;
     use nautilus_model::identifiers::InstrumentId;
     use rstest::rstest;
 
     use super::{BookSequenceOutcome, BookSyncSignalKind, BookSyncTracker};
     use crate::websocket::error::PolymarketWsError;
-
-    fn record_snapshot(
-        tracker: &BookSyncTracker,
-        subs: &DashSet<InstrumentId>,
-        instrument_id: InstrumentId,
-        now: Instant,
-    ) -> bool {
-        tracker
-            .record_snapshot_if_subscribed(subs, instrument_id, 0.into(), now)
-            .unwrap()
-    }
 
     fn instrument_id() -> InstrumentId {
         InstrumentId::from("0xCOND-0xTOKEN.POLYMARKET")
@@ -465,18 +417,16 @@ mod tests {
         let instrument_id = instrument_id();
         let now = Instant::now();
 
-        let first = tracker.validate_incremental_if_subscribed(&subs, instrument_id, 0.into(), now);
+        let first = tracker.validate_incremental_if_subscribed(&subs, instrument_id, now);
 
         // Gated but unowned: a repeated incremental asks again instead of suppressing forever
-        let unowned =
-            tracker.validate_incremental_if_subscribed(&subs, instrument_id, 0.into(), now);
+        let unowned = tracker.validate_incremental_if_subscribed(&subs, instrument_id, now);
         let recovery = tracker
             .claim_recovery_if_subscribed(&subs, instrument_id)
             .unwrap();
-        let owned = tracker.validate_incremental_if_subscribed(&subs, instrument_id, 0.into(), now);
-        assert!(record_snapshot(&tracker, &subs, instrument_id, now));
-        let steady =
-            tracker.validate_incremental_if_subscribed(&subs, instrument_id, 0.into(), now);
+        let owned = tracker.validate_incremental_if_subscribed(&subs, instrument_id, now);
+        assert!(tracker.record_snapshot_if_subscribed(&subs, instrument_id, now));
+        let steady = tracker.validate_incremental_if_subscribed(&subs, instrument_id, now);
 
         assert_eq!(first, BookSequenceOutcome::Recover);
         assert_eq!(unowned, BookSequenceOutcome::Recover);
@@ -496,15 +446,14 @@ mod tests {
         let (tracker, subs) = subscribed_tracker();
         let instrument_id = instrument_id();
         let now = Instant::now();
-        assert!(record_snapshot(&tracker, &subs, instrument_id, now));
+        assert!(tracker.record_snapshot_if_subscribed(&subs, instrument_id, now));
         tracker.reset_for_instruments(&subs, &[instrument_id], now);
 
         if !timeout.is_zero() {
             tracker.seed_pending_snapshots(&subs, &[instrument_id], timeout, now);
         }
 
-        let outcome =
-            tracker.validate_incremental_if_subscribed(&subs, instrument_id, 0.into(), now);
+        let outcome = tracker.validate_incremental_if_subscribed(&subs, instrument_id, now);
 
         assert_eq!(outcome, expected);
         assert!(tracker.book_gated(instrument_id));
@@ -521,7 +470,7 @@ mod tests {
             .claim_recovery_if_subscribed(&subs, instrument_id)
             .unwrap();
         let owned = tracker.request_snapshot_if_subscribed(&subs, instrument_id, now);
-        assert!(record_snapshot(&tracker, &subs, instrument_id, now));
+        assert!(tracker.record_snapshot_if_subscribed(&subs, instrument_id, now));
         let synced = tracker.request_snapshot_if_subscribed(&subs, instrument_id, now);
         let unsubscribed = tracker.request_snapshot_if_subscribed(
             &DashSet::new(),
@@ -545,27 +494,20 @@ mod tests {
         let now = Instant::now();
         let error = || PolymarketWsError::InvalidSnapshot("hash mismatch".into());
 
-        let unowned =
-            tracker.reject_snapshot_if_subscribed(&subs, instrument_id, None, error(), now);
+        let unowned = tracker.reject_snapshot_if_subscribed(&subs, instrument_id, error(), now);
         let recovery = tracker
             .claim_recovery_if_subscribed(&subs, instrument_id)
             .unwrap();
         assert!(recovery.begin_replacement());
-        let in_flight =
-            tracker.reject_snapshot_if_subscribed(&subs, instrument_id, None, error(), now);
+        let in_flight = tracker.reject_snapshot_if_subscribed(&subs, instrument_id, error(), now);
         assert!(matches!(
             *recovery.outcome.borrow(),
             BookRecoveryOutcome::Pending
         ));
         recovery.gate.open();
-        let owned = tracker.reject_snapshot_if_subscribed(&subs, instrument_id, None, error(), now);
-        let unsubscribed = tracker.reject_snapshot_if_subscribed(
-            &DashSet::new(),
-            instrument_id,
-            None,
-            error(),
-            now,
-        );
+        let owned = tracker.reject_snapshot_if_subscribed(&subs, instrument_id, error(), now);
+        let unsubscribed =
+            tracker.reject_snapshot_if_subscribed(&DashSet::new(), instrument_id, error(), now);
 
         assert_eq!(unowned, BookSequenceOutcome::Recover);
         assert_eq!(in_flight, BookSequenceOutcome::Suppress);
@@ -590,7 +532,6 @@ mod tests {
         let outcome = tracker.reject_snapshot_if_subscribed(
             &subs,
             instrument_id,
-            None,
             PolymarketWsError::InvalidSnapshot("hash mismatch".into()),
             now,
         );
@@ -619,20 +560,20 @@ mod tests {
                 .is_none()
         );
         assert_eq!(
-            tracker.validate_incremental_if_subscribed(&subs, instrument_id, 0.into(), now),
+            tracker.validate_incremental_if_subscribed(&subs, instrument_id, now),
             BookSequenceOutcome::Suppress
         );
         assert!(matches!(
             *recovery.outcome.borrow(),
             BookRecoveryOutcome::Pending
         ));
-        assert!(record_snapshot(&tracker, &subs, instrument_id, now));
+        assert!(tracker.record_snapshot_if_subscribed(&subs, instrument_id, now));
         assert!(matches!(
             *recovery.outcome.borrow(),
             BookRecoveryOutcome::Accepted
         ));
         assert_eq!(
-            tracker.validate_incremental_if_subscribed(&subs, instrument_id, 0.into(), now),
+            tracker.validate_incremental_if_subscribed(&subs, instrument_id, now),
             BookSequenceOutcome::Accept
         );
     }
@@ -652,11 +593,11 @@ mod tests {
                 "subscribe rejected".into(),
             )));
 
-        let during_write = record_snapshot(&tracker, &subs, instrument_id, now);
+        let during_write = tracker.record_snapshot_if_subscribed(&subs, instrument_id, now);
         let second_owner = tracker.claim_recovery_if_subscribed(&subs, instrument_id);
         let gated = tracker.book_gated(instrument_id);
         recovery.gate.open();
-        let after_write = record_snapshot(&tracker, &subs, instrument_id, now);
+        let after_write = tracker.record_snapshot_if_subscribed(&subs, instrument_id, now);
 
         assert!(!during_write);
         assert!(second_owner.is_none());
@@ -675,7 +616,7 @@ mod tests {
         let now = Instant::now();
 
         if previously_synced {
-            assert!(record_snapshot(&tracker, &subs, instrument_id, now));
+            assert!(tracker.record_snapshot_if_subscribed(&subs, instrument_id, now));
         }
 
         let recovery = tracker
@@ -683,7 +624,7 @@ mod tests {
             .unwrap();
 
         assert!(recovery.begin_replacement());
-        assert!(!record_snapshot(&tracker, &subs, instrument_id, now));
+        assert!(!tracker.record_snapshot_if_subscribed(&subs, instrument_id, now));
         assert!(matches!(
             *recovery.outcome.borrow(),
             BookRecoveryOutcome::Pending
@@ -693,14 +634,14 @@ mod tests {
             previously_synced
         );
         recovery.gate.open();
-        assert!(record_snapshot(&tracker, &subs, instrument_id, now));
+        assert!(tracker.record_snapshot_if_subscribed(&subs, instrument_id, now));
         assert!(tracker.has_accepted_snapshot(instrument_id));
         assert!(matches!(
             *recovery.outcome.borrow(),
             BookRecoveryOutcome::Accepted
         ));
         assert_eq!(
-            tracker.validate_incremental_if_subscribed(&subs, instrument_id, 0.into(), now),
+            tracker.validate_incremental_if_subscribed(&subs, instrument_id, now),
             BookSequenceOutcome::Accept
         );
     }
@@ -711,16 +652,16 @@ mod tests {
         let instrument_id = instrument_id();
         let now = Instant::now();
 
-        let first = tracker.request_recovery_if_subscribed(&subs, instrument_id, None, now);
+        let first = tracker.request_recovery_if_subscribed(&subs, instrument_id, now);
 
         // Still gated but unowned: a repeated request may claim an owner
         // instead of suppressing forever.
-        let repeated = tracker.request_recovery_if_subscribed(&subs, instrument_id, None, now);
+        let repeated = tracker.request_recovery_if_subscribed(&subs, instrument_id, now);
         let gated = tracker.book_gated(instrument_id);
         let _recovery = tracker
             .claim_recovery_if_subscribed(&subs, instrument_id)
             .unwrap();
-        let owned = tracker.request_recovery_if_subscribed(&subs, instrument_id, None, now);
+        let owned = tracker.request_recovery_if_subscribed(&subs, instrument_id, now);
 
         assert_eq!(first, BookSequenceOutcome::Recover);
         assert_eq!(repeated, BookSequenceOutcome::Recover);
@@ -741,13 +682,12 @@ mod tests {
         let inside_window = tracker.request_recovery_if_subscribed(
             &subs,
             instrument_id,
-            None,
             now.checked_add(Duration::from_secs(1)).unwrap(),
         );
         let filter = AHashSet::from_iter([instrument_id]);
         let expired = tracker
             .take_expired_snapshots(&filter, now.checked_add(Duration::from_secs(3)).unwrap());
-        let after_expiry = tracker.request_recovery_if_subscribed(&subs, instrument_id, None, now);
+        let after_expiry = tracker.request_recovery_if_subscribed(&subs, instrument_id, now);
 
         assert_eq!(inside_window, BookSequenceOutcome::Suppress);
         assert_eq!(expired.len(), 1);
@@ -763,7 +703,7 @@ mod tests {
         let now = Instant::now();
 
         assert_eq!(
-            tracker.request_recovery_if_subscribed(&subs, instrument_id, None, now),
+            tracker.request_recovery_if_subscribed(&subs, instrument_id, now),
             BookSequenceOutcome::Recover
         );
 
@@ -785,9 +725,9 @@ mod tests {
         let instrument_id = instrument_id();
         let now = Instant::now();
 
-        assert!(!record_snapshot(&tracker, &subs, instrument_id, now));
+        assert!(!tracker.record_snapshot_if_subscribed(&subs, instrument_id, now));
         assert_eq!(
-            tracker.validate_incremental_if_subscribed(&subs, instrument_id, 0.into(), now),
+            tracker.validate_incremental_if_subscribed(&subs, instrument_id, now),
             BookSequenceOutcome::Suppress
         );
         assert!(is_empty(&tracker));
@@ -800,8 +740,7 @@ mod tests {
         let now = Instant::now();
         let threshold = Duration::from_secs(5);
 
-        assert!(record_snapshot(
-            &tracker,
+        assert!(tracker.record_snapshot_if_subscribed(
             &subs,
             instrument_id,
             now.checked_sub(Duration::from_secs(6)).unwrap()
@@ -852,7 +791,7 @@ mod tests {
         }
 
         if accepted {
-            assert!(record_snapshot(&tracker, &subs, instrument_id, now));
+            assert!(tracker.record_snapshot_if_subscribed(&subs, instrument_id, now));
         }
 
         let owner = recovering.then(|| {
@@ -954,7 +893,7 @@ mod tests {
         let instrument_id = instrument_id();
         let now = Instant::now();
 
-        assert!(record_snapshot(&tracker, &subs, instrument_id, now));
+        assert!(tracker.record_snapshot_if_subscribed(&subs, instrument_id, now));
         tracker.seed_pending_snapshots(
             &subs,
             &[instrument_id],
@@ -983,7 +922,7 @@ mod tests {
         let instrument_id = instrument_id();
         let now = Instant::now();
 
-        assert!(record_snapshot(&tracker, &subs, instrument_id, now));
+        assert!(tracker.record_snapshot_if_subscribed(&subs, instrument_id, now));
         tracker.seed_pending_snapshots(&subs, &[instrument_id], Duration::from_secs(3), now);
         tracker.reset_for_instruments(&subs, &[instrument_id], now);
 
@@ -997,13 +936,13 @@ mod tests {
         );
         assert!(tracker.book_gated(instrument_id));
         assert_eq!(
-            tracker.validate_incremental_if_subscribed(&subs, instrument_id, 0.into(), now),
+            tracker.validate_incremental_if_subscribed(&subs, instrument_id, now),
             BookSequenceOutcome::Recover
         );
 
-        assert!(record_snapshot(&tracker, &subs, instrument_id, now));
+        assert!(tracker.record_snapshot_if_subscribed(&subs, instrument_id, now));
         assert_eq!(
-            tracker.validate_incremental_if_subscribed(&subs, instrument_id, 0.into(), now),
+            tracker.validate_incremental_if_subscribed(&subs, instrument_id, now),
             BookSequenceOutcome::Accept
         );
     }
@@ -1018,12 +957,7 @@ mod tests {
             .unwrap();
 
         assert!(recovery.begin_replacement());
-        assert_eq!(
-            tracker.record_snapshot_if_subscribed(&subs, instrument_id, 100.into(), now),
-            Ok(false)
-        );
         tracker.reset_for_instruments(&subs, &[instrument_id], now);
-        assert_eq!(tracker.withheld_timestamp(instrument_id), None);
 
         assert!(!recovery.cancellation.is_cancelled());
         assert!(
@@ -1032,17 +966,17 @@ mod tests {
                 .is_none()
         );
         assert!(recovery.gate.lock().is_closed());
-        assert!(!record_snapshot(&tracker, &subs, instrument_id, now));
+        assert!(!tracker.record_snapshot_if_subscribed(&subs, instrument_id, now));
 
         recovery.gate.open();
 
-        assert!(record_snapshot(&tracker, &subs, instrument_id, now));
+        assert!(tracker.record_snapshot_if_subscribed(&subs, instrument_id, now));
         assert!(matches!(
             *recovery.outcome.borrow(),
             BookRecoveryOutcome::Accepted
         ));
         assert_eq!(
-            tracker.validate_incremental_if_subscribed(&subs, instrument_id, 0.into(), now),
+            tracker.validate_incremental_if_subscribed(&subs, instrument_id, now),
             BookSequenceOutcome::Accept
         );
     }
@@ -1060,7 +994,7 @@ mod tests {
 
         match phase {
             0 => {
-                assert!(record_snapshot(&tracker, &subs, instrument_id, now));
+                assert!(tracker.record_snapshot_if_subscribed(&subs, instrument_id, now));
             }
             1 => recovery.cancellation.cancel(),
             _ => unreachable!(),
@@ -1073,7 +1007,7 @@ mod tests {
 
         assert!(recovery.cancellation.is_cancelled());
         assert!(!replacement.cancellation.is_cancelled());
-        assert!(record_snapshot(&tracker, &subs, instrument_id, now));
+        assert!(tracker.record_snapshot_if_subscribed(&subs, instrument_id, now));
         assert!(replacement.is_accepted());
     }
 
@@ -1087,7 +1021,7 @@ mod tests {
         let now = Instant::now();
 
         if boundary == 2 {
-            assert!(record_snapshot(&tracker, &subs, instrument_id, now));
+            assert!(tracker.record_snapshot_if_subscribed(&subs, instrument_id, now));
         }
 
         let obsolete = tracker
@@ -1097,7 +1031,7 @@ mod tests {
         match boundary {
             0 => tracker.remove(instrument_id),
             1 => {
-                assert!(record_snapshot(&tracker, &subs, instrument_id, now));
+                assert!(tracker.record_snapshot_if_subscribed(&subs, instrument_id, now));
                 tracker.reset_for_instruments(&subs, &[instrument_id], now);
             }
             2 => tracker.disconnect(),
@@ -1110,7 +1044,7 @@ mod tests {
             .unwrap();
         assert!(!obsolete.begin_replacement());
         assert!(!current.cancellation.is_cancelled());
-        assert!(record_snapshot(&tracker, &subs, instrument_id, now));
+        assert!(tracker.record_snapshot_if_subscribed(&subs, instrument_id, now));
         assert!(current.is_accepted());
     }
 
@@ -1125,11 +1059,11 @@ mod tests {
         tracker.seed_pending_snapshots(&subs, &[instrument_id], Duration::from_secs(3), now);
         assert!(tracker.book_gated(instrument_id));
 
-        assert!(record_snapshot(&tracker, &subs, instrument_id, now));
+        assert!(tracker.record_snapshot_if_subscribed(&subs, instrument_id, now));
         assert!(!tracker.book_gated(instrument_id));
 
         assert_eq!(
-            tracker.request_recovery_if_subscribed(&subs, instrument_id, None, now),
+            tracker.request_recovery_if_subscribed(&subs, instrument_id, now),
             BookSequenceOutcome::Recover
         );
         assert!(tracker.book_gated(instrument_id));
@@ -1149,7 +1083,7 @@ mod tests {
         let instrument_id = instrument_id();
         let now = Instant::now();
 
-        assert!(record_snapshot(&tracker, &subs, instrument_id, now));
+        assert!(tracker.record_snapshot_if_subscribed(&subs, instrument_id, now));
         tracker.seed_pending_snapshots(&subs, &[instrument_id], Duration::from_secs(3), now);
         assert!(
             tracker
@@ -1172,18 +1106,13 @@ mod tests {
         let subs = DashSet::new();
         subs.insert(first);
         subs.insert(second);
-        assert!(record_snapshot(&tracker, &subs, first, now));
+        assert!(tracker.record_snapshot_if_subscribed(&subs, first, now));
         tracker.seed_pending_snapshots(&subs, &[first, second], Duration::from_secs(3), now);
-        assert_eq!(
-            tracker.request_recovery_if_subscribed(&subs, first, Some(100.into()), now),
-            BookSequenceOutcome::Suppress
-        );
         let recovery = tracker.claim_recovery_if_subscribed(&subs, second).unwrap();
 
         tracker.disconnect();
 
         assert!(tracker.has_accepted_snapshot(first));
-        assert_eq!(tracker.withheld_timestamp(first), None);
         assert!(!tracker.book_gated(first));
         assert!(!has_pending_snapshot(&tracker, first));
         assert!(!is_tracked(&tracker, second));
@@ -1196,10 +1125,9 @@ mod tests {
     }
 
     #[rstest]
-    fn recovery_event_order_preserves_snapshot_and_owner_guards(#[values(0, 50, 100)] ts: u64) {
-        let ts = UnixNanos::from(ts);
+    fn recovery_event_order_preserves_snapshot_and_owner_guards() {
         // Covers every ordering of five tracker events
-        for trace in 0_u32..7_u32.pow(5) {
+        for trace in 0_u32..6_u32.pow(5) {
             let tracker = BookSyncTracker::default();
             let id = instrument_id();
             let subs = DashSet::new();
@@ -1208,12 +1136,11 @@ mod tests {
             let mut obsolete = Vec::new();
             let mut pending = false;
             let mut accepted = false;
-            let mut floor: Option<UnixNanos> = None;
             let mut steps = trace;
 
-            for step in 0_u32..5 {
-                let event = steps % 7;
-                steps /= 7;
+            for step in 0..5 {
+                let event = steps % 6;
+                steps /= 6;
 
                 match event {
                     0 => {
@@ -1230,23 +1157,16 @@ mod tests {
                         pending = false;
                     }
                     2 => {
-                        let expected = match floor {
-                            Some(floor) if ts < floor => Err(floor),
-                            _ => Ok(!pending),
-                        };
+                        // Snapshot acceptance is idempotent: only a closed send
+                        // gate suppresses it.
+                        let expected = !pending;
 
                         assert_eq!(
-                            tracker.record_snapshot_if_subscribed(&subs, id, ts, Instant::now()),
+                            tracker.record_snapshot_if_subscribed(&subs, id, Instant::now()),
                             expected,
                             "trace={trace}, step={step}"
                         );
-
-                        if expected == Ok(true) {
-                            accepted = true;
-                            floor = None;
-                        } else if expected == Ok(false) {
-                            floor = Some(ts);
-                        }
+                        accepted |= expected;
                     }
                     3 => {
                         // A rejection reaches only a running owner
@@ -1268,31 +1188,10 @@ mod tests {
                         owner = tracker.claim_recovery_if_subscribed(&subs, id).unwrap();
                         pending = false;
                         accepted = false;
-                        floor = None;
                     }
                     5 => {
                         for previous in &obsolete {
                             assert!(!previous.begin_replacement(), "trace={trace}, step={step}");
-                        }
-                    }
-                    6 => {
-                        let incoming = UnixNanos::from(u64::from(step + 1) * 20);
-                        assert_eq!(
-                            tracker.validate_incremental_if_subscribed(
-                                &subs,
-                                id,
-                                incoming,
-                                Instant::now()
-                            ),
-                            if accepted {
-                                BookSequenceOutcome::Accept
-                            } else {
-                                BookSequenceOutcome::Suppress
-                            }
-                        );
-
-                        if !accepted {
-                            floor = floor.max(Some(incoming));
                         }
                     }
                     _ => unreachable!(),
@@ -1300,11 +1199,6 @@ mod tests {
 
                 assert!(
                     !owner.cancellation.is_cancelled(),
-                    "trace={trace}, step={step}"
-                );
-                assert_eq!(
-                    tracker.withheld_timestamp(id),
-                    floor,
                     "trace={trace}, step={step}"
                 );
                 assert_eq!(
@@ -1328,10 +1222,10 @@ mod tests {
         let past = now.checked_sub(Duration::from_secs(6)).unwrap();
         let threshold = Duration::from_secs(5);
 
-        assert!(record_snapshot(&tracker, &subs, stale_id, past));
-        assert!(record_snapshot(&tracker, &subs, steady_id, past));
+        assert!(tracker.record_snapshot_if_subscribed(&subs, stale_id, past));
+        assert!(tracker.record_snapshot_if_subscribed(&subs, steady_id, past));
         assert_eq!(
-            tracker.validate_incremental_if_subscribed(&subs, steady_id, 0.into(), now),
+            tracker.validate_incremental_if_subscribed(&subs, steady_id, now),
             BookSequenceOutcome::Accept
         );
 
@@ -1348,7 +1242,7 @@ mod tests {
         let now = Instant::now();
         let threshold = Duration::from_secs(5);
 
-        assert!(record_snapshot(&tracker, &subs, instrument_id, now));
+        assert!(tracker.record_snapshot_if_subscribed(&subs, instrument_id, now));
 
         // Elapsed exactly at the threshold is not stale.
         assert!(
@@ -1457,8 +1351,8 @@ mod tests {
         let past = now.checked_sub(Duration::from_secs(6)).unwrap();
         let threshold = Duration::from_secs(5);
 
-        assert!(record_snapshot(&tracker, &subs, recovering_id, past));
-        assert!(record_snapshot(&tracker, &subs, steady_id, past));
+        assert!(tracker.record_snapshot_if_subscribed(&subs, recovering_id, past));
+        assert!(tracker.record_snapshot_if_subscribed(&subs, steady_id, past));
 
         let _recovery = tracker
             .claim_recovery_if_subscribed(&subs, recovering_id)
@@ -1476,15 +1370,15 @@ mod tests {
         let instrument_id = instrument_id();
         let now = Instant::now();
 
-        assert!(record_snapshot(&tracker, &subs, instrument_id, now));
+        assert!(tracker.record_snapshot_if_subscribed(&subs, instrument_id, now));
 
         // Mirror `unsubscribe_book_deltas`: drop the subscription, then clear.
         subs.remove(&instrument_id);
         tracker.remove(instrument_id);
 
-        assert!(!record_snapshot(&tracker, &subs, instrument_id, now));
+        assert!(!tracker.record_snapshot_if_subscribed(&subs, instrument_id, now));
         assert_eq!(
-            tracker.validate_incremental_if_subscribed(&subs, instrument_id, 0.into(), now),
+            tracker.validate_incremental_if_subscribed(&subs, instrument_id, now),
             BookSequenceOutcome::Suppress
         );
         assert!(is_empty(&tracker));
@@ -1498,7 +1392,7 @@ mod tests {
         let now = Instant::now();
 
         assert_eq!(
-            tracker.request_recovery_if_subscribed(&subs, instrument_id, None, now),
+            tracker.request_recovery_if_subscribed(&subs, instrument_id, now),
             BookSequenceOutcome::Suppress
         );
         assert!(is_empty(&tracker));
@@ -1506,7 +1400,7 @@ mod tests {
         subs.insert(instrument_id);
 
         assert_eq!(
-            tracker.request_recovery_if_subscribed(&subs, instrument_id, None, now),
+            tracker.request_recovery_if_subscribed(&subs, instrument_id, now),
             BookSequenceOutcome::Recover
         );
         assert!(tracker.book_gated(instrument_id));

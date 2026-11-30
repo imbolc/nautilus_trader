@@ -17,20 +17,9 @@
 
 use std::time::Duration;
 
-use nautilus_network::retry::RetryConfig;
 use rand::RngExt;
 
 pub(crate) const AUTO_LOAD_RETRY_JITTER_FRACTION: f64 = 0.25;
-
-/// Returns HTTP retry defaults with attempt timeouts enforced by the HTTP client.
-pub(crate) fn http_retry_config() -> RetryConfig {
-    RetryConfig {
-        jitter_ms: 1_000,
-        operation_timeout_ms: None,
-        max_elapsed_ms: Some(180_000),
-        ..RetryConfig::default()
-    }
-}
 
 /// Computes the auto-load retry sleep duration for `attempt`.
 ///

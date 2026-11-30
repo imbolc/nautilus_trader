@@ -28,8 +28,6 @@ use nautilus_core::{datetime::SECONDS_IN_MINUTE, string::secret::SecretString};
 use nautilus_live::book::DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS;
 use nautilus_model::identifiers::{AccountId, InstrumentId};
 use nautilus_network::{
-    backoff::ExponentialBackoff,
-    retry::RetryConfig,
     transport::TransportError,
     websocket::{TransportBackend, proxy::ProxyUrl},
 };
@@ -39,7 +37,7 @@ use crate::{
     common::{
         credential::{Credential, credential_env_vars, validate_env_override},
         enums::{PolymarketSignatureType, PolymarketSignerType},
-        retry::{AUTO_LOAD_RETRY_JITTER_FRACTION, http_retry_config},
+        retry::AUTO_LOAD_RETRY_JITTER_FRACTION,
         urls,
     },
     filters::InstrumentFilter,
@@ -65,7 +63,7 @@ fn default_updown_assets() -> Vec<String> {
 /// `{asset}-updown-{interval_mins}m-{unix_timestamp}`, where the timestamp is
 /// aligned to the start of the interval. The builder emits slugs for each
 /// configured asset and period.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -194,7 +192,7 @@ impl PolymarketUpDownEventSlugConfig {
 ///
 /// This mirrors the Python adapter's `instrument_config` layering so scoped
 /// market bootstrap can migrate naturally to the Rust/pyO3 live path.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -361,7 +359,7 @@ impl PolymarketInstrumentProviderConfig {
 /// `filters` and `new_market_filter` hold `Arc<dyn InstrumentFilter>` trait objects
 /// and are skipped during serialization; they default to empty/`None` and must be
 /// installed programmatically after deserialization.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -395,15 +393,6 @@ pub struct PolymarketDataClientConfig {
     /// HTTP timeout in seconds.
     #[builder(default = 60)]
     pub http_timeout_secs: u64,
-    /// Maximum retries for Gamma HTTP requests. Set to `0` for a single attempt.
-    #[builder(default = RetryConfig::default().max_retries)]
-    pub max_retries: u32,
-    /// Initial Gamma HTTP retry delay in milliseconds.
-    #[builder(default = RetryConfig::default().initial_delay_ms)]
-    pub retry_delay_initial_ms: u64,
-    /// Maximum exponential Gamma HTTP retry delay in milliseconds.
-    #[builder(default = RetryConfig::default().max_delay_ms)]
-    pub retry_delay_max_ms: u64,
     /// Timeout in seconds per market and reference-price WebSocket connection attempt,
     /// including reconnects, and for sends waiting for reconnection. Must be positive;
     /// keep it above the 5-second maximum reconnect backoff.
@@ -443,8 +432,7 @@ pub struct PolymarketDataClientConfig {
     pub auto_load_debounce_ms: u64,
     /// Maximum retry attempts on transient auto-load failures (markets in the CLOB
     /// hydration window that return empty protocol-selected outcome IDs from Gamma,
-    /// or that are absent from the bulk response). Set to `0` to disable auto-load
-    /// retries; Gamma HTTP requests still use `max_retries`.
+    /// or that are absent from the bulk response). Set to `0` to disable retry.
     #[builder(default = 12)]
     pub auto_load_max_retries: u32,
     /// Initial delay (seconds) between transient auto-load retries; backed off
@@ -495,9 +483,6 @@ nautilus_core::impl_pyo3_config_getters!(PolymarketDataClientConfig {
     base_url_gamma: Option<String>,
     base_url_data_api: Option<String>,
     http_timeout_secs: u64,
-    max_retries: u32,
-    retry_delay_initial_ms: u64,
-    retry_delay_max_ms: u64,
     ws_timeout_secs: u64,
     ws_max_subscriptions: usize,
     update_instruments_interval_mins: Option<u64>,
@@ -547,15 +532,6 @@ impl PolymarketDataClientConfig {
             "must be positive",
         )?;
 
-        let retry = self.retry_config();
-        ExponentialBackoff::new(
-            Duration::from_millis(retry.initial_delay_ms),
-            Duration::from_millis(retry.max_delay_ms),
-            retry.backoff_factor,
-            retry.jitter_ms,
-            retry.immediate_first,
-        )?;
-
         for (field, seconds) in [
             (
                 "auto_load_retry_delay_initial_secs",
@@ -589,15 +565,6 @@ impl PolymarketDataClientConfig {
         }
 
         Ok(())
-    }
-
-    pub(crate) fn retry_config(&self) -> RetryConfig {
-        RetryConfig {
-            max_retries: self.max_retries,
-            initial_delay_ms: self.retry_delay_initial_ms,
-            max_delay_ms: self.retry_delay_max_ms,
-            ..http_retry_config()
-        }
     }
 
     /// Returns the validated proxy URL, if configured.
@@ -696,7 +663,7 @@ impl PolymarketDataClientConfig {
 }
 
 /// Configuration for the Polymarket execution client.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -1012,9 +979,6 @@ mod tests {
     fn data_config_book_sync_defaults_match_documented_values() {
         let config = PolymarketDataClientConfig::default();
 
-        assert_eq!(config.max_retries, 3);
-        assert_eq!(config.retry_delay_initial_ms, 1_000);
-        assert_eq!(config.retry_delay_max_ms, 10_000);
         assert_eq!(config.book_snapshot_timeout_secs, 10);
         assert_eq!(config.book_stale_check_interval_secs, 5);
         assert_eq!(
@@ -1039,9 +1003,6 @@ mod tests {
         let config: PolymarketDataClientConfig = toml::from_str(
             "
 http_timeout_secs = 30
-max_retries = 5
-retry_delay_initial_ms = 25
-retry_delay_max_ms = 100
 ws_max_subscriptions = 50
 update_instruments_interval_mins = 5
 subscribe_new_markets = true
@@ -1058,12 +1019,6 @@ resolve_poll_max_wait_secs = 1800
         assert!(config.instrument_config.is_none());
         assert!(config.filters.is_empty());
         assert_eq!(config.http_timeout_secs, 30);
-        let retry = config.retry_config();
-        assert_eq!(retry.max_retries, 5);
-        assert_eq!(retry.initial_delay_ms, 25);
-        assert_eq!(retry.max_delay_ms, 100);
-        assert_eq!(retry.operation_timeout_ms, None);
-        assert_eq!(retry.max_elapsed_ms, Some(180_000));
         assert_eq!(config.ws_max_subscriptions, 50);
         assert_eq!(config.update_instruments_interval_mins, Some(5));
         assert!(config.subscribe_new_markets);

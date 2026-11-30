@@ -43,22 +43,10 @@ impl BookIntegrity {
         timestamp < self.latest_timestamp
     }
 
-    pub(crate) fn snapshot_coverage(
-        &self,
-        timestamp: UnixNanos,
-        hash: Option<&str>,
-    ) -> Option<UnixNanos> {
-        if timestamp < self.published_timestamp {
-            return None;
-        }
-
-        if self.is_stale(timestamp) {
-            return hash
-                .filter(|hash| self.withheld_hash.as_deref() == Some(*hash))
-                .map(|_| self.latest_timestamp);
-        }
-
-        Some(timestamp)
+    pub(crate) fn is_stale_snapshot(&self, timestamp: UnixNanos, hash: Option<&str>) -> bool {
+        timestamp < self.published_timestamp
+            || self.is_stale(timestamp)
+                && hash.is_none_or(|hash| self.withheld_hash.as_deref() != Some(hash))
     }
 
     pub(crate) fn withhold(&mut self, hash: &str) {

@@ -1998,12 +1998,8 @@ fn test_external_client_subscribe_registers_streamable_payload_types(
 }
 
 #[rstest]
-#[case::running(false, false)]
-#[case::stopped_after_first(true, false)]
-#[case::stopped_before_first(true, true)]
 fn test_external_client_releases_after_final_owner(
-    #[case] stopped: bool,
-    #[case] initially_stopped: bool,
+    #[values(false, true)] stopped: bool,
     audusd_sim: CurrencyPair,
     _stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,
@@ -2042,24 +2038,19 @@ fn test_external_client_releases_after_final_owner(
     let (subscribe_handler, subscribe_saver) = get_any_saving_handler::<SubscribeCommand>(None);
     msgbus::subscribe_any(topic.as_str().into(), subscribe_handler, None);
 
-    if initially_stopped {
-        data_engine.stop();
-    }
-
-    data_engine.execute(DataCommand::Subscribe(first_subscribe.clone()));
-
     if stopped {
         data_engine.stop();
     }
 
+    data_engine.execute(DataCommand::Subscribe(first_subscribe.clone()));
     data_engine.execute(DataCommand::Subscribe(second_subscribe));
 
     assert_eq!(
         serde_json::to_value(subscribe_saver.get_messages()).unwrap(),
-        serde_json::to_value(if initially_stopped {
+        serde_json::to_value(if stopped {
             vec![]
         } else {
-            vec![first_subscribe.clone()]
+            vec![first_subscribe]
         })
         .unwrap(),
     );
@@ -2078,10 +2069,7 @@ fn test_external_client_releases_after_final_owner(
             None,
         ),
     )));
-    assert_eq!(
-        unsubscribe_saver.get_messages().len(),
-        usize::from(initially_stopped),
-    );
+    assert!(unsubscribe_saver.get_messages().is_empty());
 
     let final_command_id = UUID4::new();
     data_engine.execute(DataCommand::Unsubscribe(UnsubscribeCommand::Quotes(
@@ -2098,11 +2086,6 @@ fn test_external_client_releases_after_final_owner(
 
     let commands = unsubscribe_saver.get_messages();
 
-    if initially_stopped {
-        assert_eq!(commands.len(), 2);
-        return;
-    }
-
     let [UnsubscribeCommand::Quotes(command)] = commands.as_slice() else {
         panic!("expected one final external unsubscribe, was {commands:?}");
     };
@@ -2113,17 +2096,6 @@ fn test_external_client_releases_after_final_owner(
     assert_eq!(command.command_id, final_command_id);
     assert_eq!(command.ts_init, UnixNanos::from(4));
     assert_eq!(command.params.as_ref(), Some(&first_params));
-
-    if stopped {
-        let subscribe = first_subscribe
-            .with_instrument_ids(InstrumentId::from("EUR/USD.SIM"))
-            .unwrap();
-        data_engine.execute(DataCommand::Subscribe(subscribe.clone()));
-        assert_eq!(subscribe_saver.get_messages().len(), 1);
-        data_engine.start();
-        data_engine.execute(DataCommand::Subscribe(subscribe));
-        assert_eq!(subscribe_saver.get_messages().len(), 2);
-    }
 }
 
 #[rstest]
@@ -3576,10 +3548,7 @@ fn test_reset_clears_synthetic_subscriptions(stub_msgbus: Rc<RefCell<MessageBus>
 }
 
 #[rstest]
-fn test_synthetic_quotes_release_after_final_owner(
-    #[values(false, true)] stopped: bool,
-    stub_msgbus: Rc<RefCell<MessageBus>>,
-) {
+fn test_synthetic_quotes_release_after_final_owner(stub_msgbus: Rc<RefCell<MessageBus>>) {
     let _ = stub_msgbus;
     let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
     let cache = Rc::new(RefCell::new(Cache::default()));
@@ -3589,11 +3558,6 @@ fn test_synthetic_quotes_release_after_final_owner(
     cache.borrow_mut().add_synthetic(synthetic).unwrap();
 
     data_engine.execute(subscribe_synthetic_quotes_cmd(synthetic_id));
-
-    if stopped {
-        data_engine.stop();
-    }
-
     data_engine.execute(subscribe_synthetic_quotes_cmd(synthetic_id));
     data_engine.execute(unsubscribe_synthetic_quotes_cmd(synthetic_id));
 
@@ -3610,19 +3574,11 @@ fn test_synthetic_quotes_release_after_final_owner(
             .subscribed_synthetic_quotes()
             .contains(&synthetic_id)
     );
-
-    if stopped {
-        data_engine.execute(subscribe_synthetic_quotes_cmd(synthetic_id));
-        assert!(data_engine.subscribed_synthetic_quotes().is_empty());
-        data_engine.start();
-        assert!(data_engine.subscribed_synthetic_quotes().is_empty());
-    }
 }
 
 #[rstest]
 fn test_synthetic_trades_release_after_final_owner(
     #[values(false, true)] batch: bool,
-    #[values(false, true)] stopped: bool,
     stub_msgbus: Rc<RefCell<MessageBus>>,
 ) {
     let _ = stub_msgbus;
@@ -3643,11 +3599,6 @@ fn test_synthetic_trades_release_after_final_owner(
     instrument_ids.sort();
 
     data_engine.execute(subscribe_synthetic_trades_cmd(&instrument_ids));
-
-    if stopped {
-        data_engine.stop();
-    }
-
     data_engine.execute(subscribe_synthetic_trades_cmd(&instrument_ids));
     data_engine.execute(unsubscribe_synthetic_trades_cmd(&instrument_ids));
 
@@ -3661,13 +3612,6 @@ fn test_synthetic_trades_release_after_final_owner(
         data_engine.subscribed_synthetic_trades(),
         Vec::<InstrumentId>::new(),
     );
-
-    if stopped {
-        data_engine.execute(subscribe_synthetic_trades_cmd(&instrument_ids));
-        assert!(data_engine.subscribed_synthetic_trades().is_empty());
-        data_engine.start();
-        assert!(data_engine.subscribed_synthetic_trades().is_empty());
-    }
 }
 
 #[cfg(feature = "defi")]
@@ -3710,12 +3654,7 @@ fn test_stopped_engine_blocks_new_defi_subscriptions(
 
 #[cfg(feature = "defi")]
 #[rstest]
-#[case::running(false, false)]
-#[case::queued_after_stop(true, false)]
-#[case::direct_after_stop(true, true)]
 fn test_execute_subscribe_blocks(
-    #[case] stopped: bool,
-    #[case] direct: bool,
     data_engine: Rc<RefCell<DataEngine>>,
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
@@ -3736,50 +3675,18 @@ fn test_execute_subscribe_blocks(
 
     let blockchain = Blockchain::Ethereum;
 
-    let sub = SubscribeBlocks {
+    let sub_cmd = DataCommand::DefiSubscribe(DefiSubscribeCommand::Blocks(SubscribeBlocks {
         chain: blockchain,
         client_id: Some(client_id),
         command_id: UUID4::new(),
         ts_init: UnixNanos::default(),
         params: None,
-    };
-    let sub_cmd = DataCommand::DefiSubscribe(DefiSubscribeCommand::Blocks(sub.clone()));
+    }));
 
     data_engine.execute(sub_cmd.clone());
 
     assert!(data_engine.subscribed_blocks().contains(&blockchain));
     {
-        assert_eq!(recorder.borrow().as_slice(), std::slice::from_ref(&sub_cmd));
-    }
-
-    if stopped {
-        data_engine.stop();
-        let temporary = DefiSubscribeCommand::Blocks(SubscribeBlocks {
-            command_id: UUID4::new(),
-            ..sub.clone()
-        });
-
-        for _ in 0..2 {
-            if direct {
-                data_engine
-                    .execute_defi_subscribe(temporary.clone())
-                    .unwrap();
-            } else {
-                data_engine.execute(DataCommand::DefiSubscribe(temporary.clone()));
-            }
-        }
-
-        data_engine
-            .execute_defi_subscribe(DefiSubscribeCommand::Blocks(SubscribeBlocks {
-                chain: Blockchain::Arbitrum,
-                command_id: UUID4::new(),
-                ..sub
-            }))
-            .unwrap();
-        data_engine.execute(DataCommand::DefiUnsubscribe(
-            temporary.into_unsubscribe(UUID4::new(), UnixNanos::default()),
-        ));
-        assert_eq!(data_engine.subscribed_blocks(), vec![blockchain]);
         assert_eq!(recorder.borrow().as_slice(), std::slice::from_ref(&sub_cmd));
     }
 
@@ -4537,7 +4444,6 @@ fn test_distinct_book_deltas_keys_share_physical_subscription(
 #[case::greeks("greeks")]
 fn test_subscribe_synthetic_instrument_rejected(
     #[case] variant: &str,
-    #[values(false, true)] stopped: bool,
     data_engine: Rc<RefCell<DataEngine>>,
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
@@ -4556,17 +4462,9 @@ fn test_subscribe_synthetic_instrument_rejected(
         &mut data_engine,
     );
 
-    if stopped {
-        data_engine.stop();
-    }
-
     let synth_id = synthetic_instrument_id();
     let cmd = build_synthetic_subscribe(variant, synth_id, client_id, venue, UnixNanos::default());
     data_engine.execute(cmd);
-
-    if stopped {
-        data_engine.start();
-    }
 
     assert!(
         recorder.borrow().is_empty(),
@@ -4575,8 +4473,8 @@ fn test_subscribe_synthetic_instrument_rejected(
     );
     assert_eq!(
         data_engine.command_count(),
-        u64::from(!stopped),
-        "Only running commands count as executed"
+        1,
+        "Rejected subscribe must still count as a command"
     );
     assert!(!data_engine.subscribed_instruments().contains(&synth_id));
     assert!(

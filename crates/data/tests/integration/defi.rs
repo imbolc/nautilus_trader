@@ -56,7 +56,6 @@ fn test_shared_pool_demand_survives_until_final_owner_retires(
     let mut fixture = DefiFixture::new(true);
     let client_id = fixture.client_ids[0];
     fixture.subscribe(0, PoolShape::Swaps, client_id);
-
     if stopped {
         fixture.engine.borrow_mut().stop();
     }

@@ -31,6 +31,7 @@ use nautilus_model::{
     data::TradeTick,
     instruments::{BinaryOption, InstrumentAny},
 };
+use nautilus_network::retry::RetryConfig;
 use pyo3::{
     conversion::IntoPyObjectExt,
     prelude::*,
@@ -41,7 +42,7 @@ use serde_json::{Value, json};
 
 use super::extract_string_map;
 use crate::{
-    common::{parse::validate_data_market_version, retry::http_retry_config},
+    common::parse::validate_data_market_version,
     http::{
         clob::PolymarketClobPublicClient,
         data_api::PolymarketDataApiHttpClient,
@@ -405,7 +406,7 @@ fn gamma_client(
     base_url: Option<String>,
     timeout_secs: u64,
 ) -> PyResult<PolymarketGammaHttpClient> {
-    PolymarketGammaHttpClient::new(base_url, timeout_secs, http_retry_config())
+    PolymarketGammaHttpClient::new(base_url, timeout_secs, RetryConfig::default())
         .map_err(to_pyruntime_err)
 }
 

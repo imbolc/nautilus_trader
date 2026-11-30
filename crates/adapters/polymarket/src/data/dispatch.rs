@@ -26,10 +26,10 @@
 //! For book-delta output, both modes ignore snapshots and price changes older than the retained mark.
 //! A recovery snapshot can cover the newest withheld update by matching its non-empty hash.
 //! A book-delta unsubscribe, shard reconnect, or tick-size change resets it; recovery cycles retain it.
-//! Events with equal timestamps retain received order.
 //! Only snapshots with complete hash inputs can be verified. With `compute_effective_deltas`
 //! enabled, snapshots emit only the net diff against published state; an empty diff emits nothing.
-//! An epoch reset requires a full snapshot reseed.
+//! An epoch reset requires a full snapshot reseed. In effective mode,
+//! best bid/ask events older than the maintained book are also ignored.
 //!
 //! Tick-size changes are handled as book epoch transitions: the local order
 //! book is dropped, incremental `price_change` deltas are gated through the
@@ -333,20 +333,12 @@ fn start_book_recovery(ctx: &WsMessageContext, instrument_id: InstrumentId) {
 
 /// Requests a fresh book snapshot for `instrument_id`, starting a recovery
 /// task when this call wins the request.
-fn request_book_recovery(
-    ctx: &WsMessageContext,
-    instrument_id: InstrumentId,
-    ts_event: Option<UnixNanos>,
-    reason: &str,
-) {
+fn request_book_recovery(ctx: &WsMessageContext, instrument_id: InstrumentId, reason: &str) {
     let outcome = ctx.subscriptions.book_sync.request_recovery_if_subscribed(
         &ctx.subscriptions.active_delta_subs,
         instrument_id,
-        ts_event,
         Instant::now(),
     );
-
-    log::debug!("Book recovery for {instrument_id}: ts_event={ts_event:?}, outcome={outcome:?}");
 
     if outcome == BookSequenceOutcome::Recover {
         log::debug!("Resyncing book for {instrument_id} {reason}");
@@ -357,25 +349,15 @@ fn request_book_recovery(
 fn reject_book_snapshot(
     ctx: &WsMessageContext,
     instrument_id: InstrumentId,
-    ts_event: Option<UnixNanos>,
     error: PolymarketWsError,
     reason: &str,
 ) {
-    log::warn!(
-        "Rejected book snapshot for {instrument_id}: ts_event={ts_event:?}, ts_last={:?}, ts_withheld={:?}: {error}",
-        book_timestamp(ctx, instrument_id),
-        ctx.subscriptions
-            .book_sync
-            .withheld_timestamp(instrument_id),
-    );
     let outcome = ctx.subscriptions.book_sync.reject_snapshot_if_subscribed(
         &ctx.subscriptions.active_delta_subs,
         instrument_id,
-        ts_event,
         error,
         Instant::now(),
     );
-    log::debug!("Book snapshot rejection for {instrument_id}: outcome={outcome:?}");
 
     if outcome == BookSequenceOutcome::Recover {
         log::debug!("Resyncing book for {instrument_id} {reason}");
@@ -408,7 +390,6 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                     reject_book_snapshot(
                         ctx,
                         instrument_id,
-                        None,
                         PolymarketWsError::InvalidSnapshot(e.to_string()),
                         "after invalid snapshot timestamp",
                     );
@@ -416,29 +397,15 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                 }
             };
 
-            let ts_last = book_timestamp(ctx, instrument_id);
-            let ts_withheld = ctx
-                .subscriptions
-                .book_sync
-                .withheld_timestamp(instrument_id);
-
-            if let Some(floor) = ts_last
-                && ts_event < floor
+            if let Some(book) = ctx.subscriptions.order_books.get(&instrument_id)
+                && ts_event < book.ts_last
             {
                 log::debug!(
-                    "Ignoring stale book snapshot for {instrument_id}: ts_event={ts_event} < minimum={floor}"
+                    "Ignoring stale book snapshot for {instrument_id}: ts_event={ts_event} < ts_last={}",
+                    book.ts_last
                 );
                 return;
             }
-
-            let reject_stale_snapshot = || {
-                ctx.subscriptions
-                    .book_sync
-                    .reject_stale_snapshot_if_subscribed(
-                        &ctx.subscriptions.active_delta_subs,
-                        instrument_id,
-                    );
-            };
 
             let mut integrity = ctx.subscriptions.book_integrity.lock();
             let mut state = ctx
@@ -447,28 +414,21 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                 .contains(&instrument_id)
                 .then(|| integrity.entry(instrument_id).or_default());
 
-            let ts_covered = if let Some(state) = state.as_mut() {
-                if let Some(book) = ctx.subscriptions.order_books.get(&instrument_id) {
-                    state.record_publication(book.ts_last);
-                }
-
-                let Some(ts_covered) = state.snapshot_coverage(ts_event, snap.hash.as_deref())
-                else {
-                    reject_stale_snapshot();
-                    return;
-                };
-                ts_covered
-            } else {
-                ts_event
-            };
-
-            if let Some(floor) = ts_withheld
-                && ts_covered < floor
+            if let Some(state) = state.as_mut()
+                && let Some(book) = ctx.subscriptions.order_books.get(&instrument_id)
             {
-                log::debug!(
-                    "Ignoring stale book snapshot for {instrument_id}: ts_event={ts_event} < minimum={floor}"
-                );
-                reject_stale_snapshot();
+                state.record_publication(book.ts_last);
+            }
+
+            if let Some(state) = state.as_mut()
+                && state.is_stale_snapshot(ts_event, snap.hash.as_deref())
+            {
+                ctx.subscriptions
+                    .book_sync
+                    .reject_stale_snapshot_if_subscribed(
+                        &ctx.subscriptions.active_delta_subs,
+                        instrument_id,
+                    );
                 return;
             }
 
@@ -489,7 +449,6 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                     reject_book_snapshot(
                         ctx,
                         instrument_id,
-                        None,
                         PolymarketWsError::InvalidSnapshot(e.to_string()),
                         "after snapshot hash verification failure",
                     );
@@ -556,17 +515,11 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                         // not seed the book or emit deltas, but quote handling
                         // below still runs: quotes are an independent
                         // subscription.
-                        let acceptance = ctx.subscriptions.book_sync.record_snapshot_if_subscribed(
+                        if ctx.subscriptions.book_sync.record_snapshot_if_subscribed(
                             &ctx.subscriptions.active_delta_subs,
                             instrument_id,
-                            ts_covered,
                             Instant::now(),
-                        );
-
-                        if acceptance == Ok(true) {
-                            log::debug!(
-                                "Accepted book snapshot for {instrument_id}: ts_event={ts_event:?}, ts_last={ts_last:?}, ts_withheld={ts_withheld:?}"
-                            );
+                        ) {
                             ctx.subscriptions
                                 .order_books
                                 .insert(instrument_id, baseline);
@@ -583,12 +536,6 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                                     log::error!("Failed to emit book deltas: {e}");
                                 }
                             }
-                        } else if let Err(floor) = acceptance {
-                            log::debug!(
-                                "Ignoring stale book snapshot for {instrument_id}: ts_event={ts_event} < minimum={floor}"
-                            );
-                            reject_stale_snapshot();
-                            return;
                         }
                     }
                     None => {
@@ -598,7 +545,6 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                         reject_book_snapshot(
                             ctx,
                             instrument_id,
-                            Some(ts_event),
                             PolymarketWsError::InvalidSnapshot(
                                 "Book snapshot could not be applied".to_string(),
                             ),
@@ -892,9 +838,8 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                 .lock()
                 .remove(&instrument_id);
             ctx.subscriptions.order_books.remove(&instrument_id);
-            ctx.subscriptions.book_sync.reset_timestamp(instrument_id);
 
-            request_book_recovery(ctx, instrument_id, None, "after tick size change");
+            request_book_recovery(ctx, instrument_id, "after tick size change");
         }
 
         MarketWsMessage::NewMarket(nm) => {
@@ -1158,11 +1103,6 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                 }
             };
 
-            if comparison_book(ctx, instrument_id).is_some_and(|book| ts_event < book.ts_last) {
-                log::trace!("Ignoring best bid/ask older than local book for {instrument_id}");
-                return;
-            }
-
             let last_quote = ctx
                 .subscriptions
                 .last_quotes
@@ -1186,6 +1126,10 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
             });
 
             let (bid_top, ask_top) = match comparison_book(ctx, instrument_id) {
+                Some(book) if book.ts_last > ts_event => {
+                    log::trace!("Ignoring best bid/ask older than local book for {instrument_id}");
+                    return;
+                }
                 Some(book) if !ctx.subscriptions.book_sync.book_gated(instrument_id) => (
                     book.best_bid_price().zip(book.best_bid_size()),
                     book.best_ask_price().zip(book.best_ask_size()),
@@ -1489,10 +1433,6 @@ fn emit_quote_if_changed(
     }
 }
 
-fn book_timestamp(ctx: &WsMessageContext, instrument_id: InstrumentId) -> Option<UnixNanos> {
-    Some(ctx.subscriptions.order_books.get(&instrument_id)?.ts_last)
-}
-
 fn handle_book_changes(
     ctx: &WsMessageContext,
     meta: TokenMeta,
@@ -1517,7 +1457,6 @@ fn handle_book_changes(
         .validate_incremental_if_subscribed(
             &ctx.subscriptions.active_delta_subs,
             instrument_id,
-            ts_event,
             Instant::now(),
         );
 
@@ -1555,7 +1494,6 @@ fn handle_book_changes(
             let outcome = ctx.subscriptions.book_sync.request_recovery_if_subscribed(
                 &ctx.subscriptions.active_delta_subs,
                 instrument_id,
-                Some(ts_event),
                 Instant::now(),
             );
             drop(integrity);
@@ -6645,7 +6583,6 @@ mod tests {
             .request_recovery_if_subscribed(
                 &client.subscriptions.active_delta_subs,
                 sibling_id,
-                None,
                 Instant::now(),
             );
         client
@@ -11882,7 +11819,6 @@ mod tests {
                 .request_recovery_if_subscribed(
                     &client.subscriptions.active_delta_subs,
                     id,
-                    None,
                     Instant::now(),
                 );
             client
@@ -12525,7 +12461,6 @@ mod tests {
         ctx.subscriptions.book_sync.request_recovery_if_subscribed(
             &ctx.subscriptions.active_delta_subs,
             instrument_id,
-            None,
             Instant::now(),
         );
         ctx.subscriptions.last_quotes.insert(
@@ -12609,12 +12544,12 @@ mod tests {
     #[case::invalid_hash(Some("invalid"))]
     fn stale_snapshot_is_ignored_before_book_and_quote_paths(
         #[case] hash: Option<&str>,
-        #[values(false, true)] effective: bool,
+        #[values(false, true)] compute_effective_deltas: bool,
     ) {
         let asset_id = "0xTOKEN_BBA_STALE_BOOK";
         let market = "0xMARKET";
         let (mut ctx, mut data_rx, instrument_id) = quote_context(asset_id);
-        ctx.compute_effective_deltas = effective;
+        ctx.compute_effective_deltas = compute_effective_deltas;
         ctx.subscriptions.active_delta_subs.insert(instrument_id);
 
         handle_market_message(
@@ -12650,7 +12585,7 @@ mod tests {
         );
         assert!(
             !ctx.subscriptions.book_sync.book_gated(instrument_id),
-            "stale snapshot must not interrupt valid updates",
+            "stale snapshot must not gate later book data",
         );
 
         handle_market_message(make_best_bid_ask(market, asset_id, "0.51", "0.52"), &ctx);
@@ -12659,11 +12594,13 @@ mod tests {
         assert_eq!(quotes.len(), 1, "expected one quote, found: {quotes:?}");
         assert_eq!(quotes[0].bid_price, Price::from("0.51"));
         assert_eq!(quotes[0].ask_price, Price::from("0.52"));
-        let bid_size = if effective {
+
+        let bid_size = if compute_effective_deltas {
             Quantity::from("50.00")
         } else {
             Quantity::from("0.00")
         };
+
         assert_eq!(quotes[0].bid_size, bid_size);
         assert_eq!(quotes[0].ask_size, Quantity::from("300.00"));
 
@@ -13240,32 +13177,35 @@ mod tests {
             "price_change while pending must not emit any events: {events:?}",
         );
 
-        let MarketWsMessage::Book(mut snap) = make_snapshot(
+        let MarketWsMessage::Book(mut snapshot) = make_snapshot(
             market,
             asset_id_str,
             &[("0.45", "5"), ("0.49", "10"), ("0.51", "8"), ("0.55", "12")],
         ) else {
-            unreachable!();
+            unreachable!("make_snapshot must return a book message");
         };
-        snap.timestamp = "1700000001998".to_string();
-        snap.hash = snapshot_hash.map(str::to_string);
+
+        snapshot.timestamp = "1700000001998".to_string();
+        snapshot.hash = snapshot_hash.map(str::to_string);
 
         for _ in 0..3 {
             assert!(recovery.begin_replacement());
             recovery.gate.open();
-            handle_market_message(MarketWsMessage::Book(snap.clone()), &ctx);
+            handle_market_message(MarketWsMessage::Book(snapshot.clone()), &ctx);
             assert!(matches!(
                 &*recovery.outcome.borrow(),
                 BookRecoveryOutcome::Rejected(PolymarketWsError::InvalidSnapshot(message))
                 if message == "Book snapshot predates an update"
             ));
         }
+        assert!(!recovery.is_accepted());
         assert!(ctx.subscriptions.book_sync.book_gated(instrument_id));
         assert!(!ctx.subscriptions.order_books.contains_key(&instrument_id));
-        assert!(!recovery.is_accepted());
         assert!(data_rx.try_recv().is_err());
-        snap.timestamp = "1700000002000".to_string();
-        handle_market_message(MarketWsMessage::Book(snap), &ctx);
+
+        snapshot.timestamp = "1700000002000".to_string();
+        handle_market_message(MarketWsMessage::Book(snapshot), &ctx);
+
         assert!(recovery.is_accepted());
         assert!(!ctx.subscriptions.book_sync.book_gated(instrument_id));
         let book = ctx
@@ -13723,7 +13663,6 @@ mod tests {
         ctx.subscriptions.book_sync.request_recovery_if_subscribed(
             &ctx.subscriptions.active_delta_subs,
             instrument_id,
-            None,
             Instant::now(),
         );
 
@@ -13780,7 +13719,6 @@ mod tests {
             ctx.subscriptions.book_sync.request_recovery_if_subscribed(
                 &ctx.subscriptions.active_delta_subs,
                 instrument_id,
-                None,
                 Instant::now(),
             );
         }
@@ -14895,7 +14833,6 @@ mod tests {
         ctx.subscriptions.book_sync.request_recovery_if_subscribed(
             &ctx.subscriptions.active_delta_subs,
             instrument_id,
-            None,
             Instant::now(),
         );
 
@@ -15670,7 +15607,6 @@ mod tests {
         ctx.subscriptions.book_sync.request_recovery_if_subscribed(
             &ctx.subscriptions.active_delta_subs,
             instrument_id,
-            None,
             Instant::now(),
         );
 
@@ -16705,15 +16641,11 @@ mod tests {
 
         // Open the delta gate without touching the manually seeded book so the
         // preceding price change still applies to an empty book.
-        assert_eq!(
-            ctx.subscriptions.book_sync.record_snapshot_if_subscribed(
-                &ctx.subscriptions.active_delta_subs,
-                instrument_id,
-                0.into(),
-                Instant::now(),
-            ),
-            Ok(true)
-        );
+        assert!(ctx.subscriptions.book_sync.record_snapshot_if_subscribed(
+            &ctx.subscriptions.active_delta_subs,
+            instrument_id,
+            Instant::now(),
+        ));
 
         handle_market_message(make_price_change(market, asset_id_str, "0.45", "20"), &ctx);
 
@@ -16846,7 +16778,6 @@ mod tests {
             ctx.subscriptions.book_sync.request_recovery_if_subscribed(
                 &ctx.subscriptions.active_delta_subs,
                 instrument_id,
-                None,
                 Instant::now(),
             ),
             BookSequenceOutcome::Recover

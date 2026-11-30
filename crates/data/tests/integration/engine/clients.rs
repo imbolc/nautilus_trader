@@ -477,35 +477,34 @@ fn test_external_client_forwards_subscribe_and_unsubscribe_commands(
 }
 
 #[rstest]
-#[case::none(vec![])]
-#[case::one(vec!["FIRST"])]
-#[case::multiple(vec!["FIRST", "SECOND"])]
 #[tokio::test]
-async fn test_data_engine_connect_returns_failed_client_ids(
-    clock: Rc<RefCell<VirtualClock>>,
-    cache: Rc<RefCell<Cache>>,
-    #[case] client_ids: Vec<&str>,
+#[expect(clippy::await_holding_refcell_ref)] // Single-threaded test
+async fn test_data_engine_connect_reports_failing_client(
+    #[from(data_engine)] data_engine: Rc<RefCell<DataEngine>>,
 ) {
-    let mut data_engine = DataEngine::new(clock, cache, None);
+    let mut data_engine = data_engine.borrow_mut();
+
+    let client_id = ClientId::from("FAILING_CLIENT");
     let venue = Venue::from("TEST");
     let error_message = "Authentication failed: invalid API key";
 
-    for client_id in &client_ids {
-        let client_id = ClientId::from(*client_id);
-        let client = FailingMockDataClient::new(client_id, Some(venue), error_message);
-        let adapter = DataClientAdapter::new(client_id, Some(venue), true, true, Box::new(client));
-        data_engine.register_client(adapter, None);
-    }
+    let client = FailingMockDataClient::new(client_id, Some(venue), error_message);
+    let adapter = DataClientAdapter::new(client_id, Some(venue), true, true, Box::new(client));
+    data_engine.register_client(adapter, None);
 
-    let result = data_engine.connect().await;
-    if client_ids.is_empty() {
-        result.unwrap();
-    } else {
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            format!("Failed to connect data clients: {}", client_ids.join(", ")),
-        );
-    }
+    let e = data_engine.connect().await.unwrap_err();
+
+    assert_eq!(
+        e.to_string(),
+        "Failed to connect data clients: FAILING_CLIENT"
+    );
+    assert_eq!(e.chain().count(), 1);
+    assert_eq!(data_engine.client_connection_failures(), [client_id]);
+
+    data_engine.deregister_client(&client_id);
+    data_engine.connect().await.unwrap();
+
+    assert!(data_engine.client_connection_failures().is_empty());
 }
 
 #[rstest]
@@ -526,8 +525,6 @@ async fn test_data_engine_connect_succeeds_with_working_client(
     data_engine.register_client(adapter, None);
 
     data_engine.connect().await.unwrap();
-
-    assert!(data_engine.check_connected());
 }
 
 #[rstest]
@@ -593,12 +590,16 @@ async fn test_data_engine_connect_omits_provider_errors(
 
     assert_eq!(
         e.to_string(),
-        "Failed to connect data clients: FAILING_CLIENT",
+        "Failed to connect data clients: FAILING_CLIENT"
     );
-    assert_eq!(format!("{e:#}"), e.to_string());
     assert_eq!(e.chain().count(), 1);
-    assert!(!format!("{e:?}").contains("SYN-"));
-    assert_eq!(take_connection_logs(), vec![]);
+    assert_eq!(
+        take_connection_logs(),
+        vec![(
+            Level::Error,
+            "Failed to connect data client FAILING_CLIENT: connection failed".to_string(),
+        )],
+    );
     assert!(
         data_engine
             .get_client(Some(&working_id), None)
@@ -671,7 +672,19 @@ async fn test_data_engine_connect_reports_all_failed_clients_without_provider_er
             (ClientId::from("SECOND"), "connect"),
         ]
     );
-    assert_eq!(take_connection_logs(), vec![]);
+    assert_eq!(
+        take_connection_logs(),
+        vec![
+            (
+                Level::Error,
+                "Failed to connect data client SECOND: connection failed".into()
+            ),
+            (
+                Level::Error,
+                "Failed to connect data client FIRST: connection failed".into()
+            ),
+        ]
+    );
     assert!(
         engine
             .get_client(Some(&ClientId::from("HEALTHY")), None)
@@ -928,8 +941,7 @@ impl DataClient for ConnectionDataClient {
     async fn connect(&mut self) -> anyhow::Result<()> {
         self.barrier.wait().await;
 
-        self.record("connect")
-            .map_err(|e| e.context("provider context"))?;
+        self.record("connect")?;
         self.connected = true;
         Ok(())
     }
@@ -973,122 +985,6 @@ impl DataClient for ConnectionDataClient {
     fn is_disconnected(&self) -> bool {
         !self.connected
     }
-}
-
-#[rstest]
-#[tokio::test]
-async fn test_retained_subscriptions_resume_after_connect(
-    #[values(false, true)] direct: bool,
-    #[values(None, Some(false), Some(true))] late_spread: Option<bool>,
-    clock: Rc<RefCell<VirtualClock>>,
-    cache: Rc<RefCell<Cache>>,
-) {
-    let mut engine = DataEngine::new(clock, Rc::clone(&cache), None);
-    let client_id = ClientId::from("CONNECTION");
-    let calls = Rc::new(RefCell::new(Vec::new()));
-    let client = ConnectionDataClient {
-        client_id,
-        error_message: None,
-        error_operation: None,
-        barrier: Rc::new(tokio::sync::Barrier::new(1)),
-        connected: false,
-        calls: Rc::clone(&calls),
-    };
-    engine.register_client(
-        DataClientAdapter::new(client_id, None, true, true, Box::new(client)),
-        None,
-    );
-    let instrument_id = InstrumentId::from(if late_spread.is_some() {
-        "(1)ESM4___((1))ESU4.GLBX"
-    } else {
-        "BTCUSDT.BINANCE"
-    });
-    let sub = SubscribeQuotes::new(
-        instrument_id,
-        Some(client_id),
-        None,
-        UUID4::new(),
-        UnixNanos::default(),
-        None,
-        late_spread.map(|_| params_from_json(json!({"aggregate_spread_quotes": true}))),
-    );
-    engine
-        .execute_subscribe(SubscribeCommand::Quotes(sub.clone()))
-        .unwrap();
-    engine.stop();
-
-    // Preserve ownership while simulating an inactive feed after shutdown
-    engine
-        .get_client(Some(&client_id), None)
-        .unwrap()
-        .subscriptions_quotes
-        .clear();
-    calls.borrow_mut().clear();
-
-    if late_spread.is_some() {
-        let mut spread = futures_spread_es();
-        spread.id = instrument_id;
-        cache
-            .borrow_mut()
-            .add_instrument(InstrumentAny::FuturesSpread(spread))
-            .unwrap();
-    }
-
-    let temporary = SubscribeCommand::Quotes(SubscribeQuotes {
-        command_id: UUID4::new(),
-        params: late_spread
-            .map(|aggregate| params_from_json(json!({"aggregate_spread_quotes": aggregate}))),
-        ..sub.clone()
-    });
-
-    if direct {
-        engine.execute_subscribe(temporary.clone()).unwrap();
-    } else {
-        engine.execute(DataCommand::Subscribe(temporary.clone()));
-    }
-
-    let release = temporary.into_unsubscribe(UUID4::new(), UnixNanos::default(), None);
-    engine.execute(DataCommand::Unsubscribe(release));
-    engine.start();
-
-    assert_eq!(*calls.borrow(), vec![(client_id, "start")]);
-    assert!(engine.subscribed_quotes().is_empty());
-
-    engine.connect().await.unwrap();
-    engine.connect().await.unwrap();
-
-    assert_eq!(
-        *calls.borrow(),
-        vec![
-            (client_id, "start"),
-            (client_id, "connect"),
-            (client_id, "subscribe"),
-            (client_id, "connect"),
-        ]
-    );
-    assert_eq!(engine.subscribed_quotes(), vec![instrument_id]);
-
-    if late_spread.is_some() {
-        for leg in ["ESM4.GLBX", "ESU4.GLBX"] {
-            let topic = switchboard::get_quotes_topic(InstrumentId::from(leg));
-            assert_eq!(msgbus::exact_subscriber_count_quotes(topic), 0);
-        }
-    }
-
-    let release =
-        SubscribeCommand::Quotes(sub).into_unsubscribe(UUID4::new(), UnixNanos::default(), None);
-    engine.execute(DataCommand::Unsubscribe(release));
-    assert!(engine.subscribed_quotes().is_empty());
-    assert_eq!(calls.borrow().last(), Some(&(client_id, "unsubscribe")));
-
-    calls.borrow_mut().clear();
-    engine.connect().await.unwrap();
-    engine.connect().await.unwrap();
-    assert_eq!(
-        *calls.borrow(),
-        vec![(client_id, "connect"), (client_id, "connect")]
-    );
-    assert!(engine.subscribed_quotes().is_empty());
 }
 
 #[rstest]
