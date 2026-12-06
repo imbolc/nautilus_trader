@@ -38,6 +38,8 @@ use nautilus_core::{
 use pyo3::{Py, PyAny, Python};
 use ustr::Ustr;
 
+use crate::actor::PublicationScope;
+
 /// Returns a positive nanosecond interval, coercing zero to one nanosecond.
 #[must_use]
 pub fn create_valid_interval(interval_ns: DurationNanos) -> NonZeroU64 {
@@ -399,10 +401,15 @@ impl TimeEventHandler {
 
     /// Dispatches the event to the installed message-bus tap, then invokes its callback.
     ///
+    /// The tap and the callback run in one publication scope. If called inside another publication,
+    /// callbacks queued in this scope run after that publication's pending callbacks.
+    ///
     /// # Panics
     ///
-    /// Panics if the message-bus tap or a Rust callback panics. The panic propagates to the caller.
+    /// Panics if the message-bus tap or a Rust callback panics. The panic propagates to the caller
+    /// and latches a fatal callback dispatch failure.
     pub fn run(self) {
+        let _publication = PublicationScope::enter();
         let Self { event, callback } = self;
         crate::msgbus::dispatch_tap_time_event(&event);
         callback.call(event);
@@ -615,8 +622,8 @@ mod tests {
     };
     #[cfg(feature = "python")]
     use crate::logging::{
-        arm_shutdown_on_error, disarm_shutdown_on_error, init_logging,
-        take_shutdown_on_error_trigger,
+        arm_shutdown_on_error, disarm_shutdown_on_error, init_logging, logger::LoggerConfig,
+        take_shutdown_on_error_trigger, writer::FileWriterConfig,
     };
     use crate::{
         calendar::CalendarSchedule,
@@ -978,8 +985,8 @@ mod tests {
         let _guard = init_logging(
             "TRADER-001".into(),
             UUID4::new(),
-            Default::default(),
-            Default::default(),
+            LoggerConfig::default(),
+            FileWriterConfig::default(),
         )
         .unwrap();
         Python::attach(|py| {

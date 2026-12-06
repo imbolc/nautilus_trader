@@ -113,9 +113,9 @@ Bybit uses the execution client's `load_ids` for this scope.
   [24-hour retention](https://bybit-exchange.github.io/docs/v5/order/order-list).
   The default venue order-history query covers seven days. With a lookback longer than seven days,
   the fill query returns only the first seven days after the cutoff, so recent fills can be absent.
-- Bulk option fill queries use Bybit's
-  [BTC default](https://bybit-exchange.github.io/docs/v5/order/execution).
-  Bounded mass status marks history incomplete whenever `OPTION` is configured.
+- With a non-empty `load_ids`, bulk option fill queries request each base coin in the scope.
+  Unscoped queries use Bybit's [BTC default](https://bybit-exchange.github.io/docs/v5/order/execution),
+  so bounded mass status marks the entire report incomplete when `OPTION` is configured.
 - Order parse and commission construction errors fail the request.
 
 See [Reconciliation reports](#reconciliation-reports) for report collection and order status mapping.
@@ -445,8 +445,47 @@ reconciliation handles the unknown price.
 | Leverage control | -    | ✓      | ✓       | -      | Not applicable for Options.                                 |
 | Margin mode      | -    | ✓      | ✓       | ✓      | `ISOLATED_MARGIN`, `REGULAR_MARGIN`, or `PORTFOLIO_MARGIN`. |
 
-Set `margin_mode` on the execution client config to apply a `BybitMarginMode` to the account when
-the client connects.
+At startup, the execution client requests any configured `margin_mode`, then reads and logs the
+effective mode from `/v5/account/info`. Leave `margin_mode` unset to keep the account's current mode.
+Startup fails if the switch request fails, even when the account already uses the configured mode.
+It also fails if the client cannot read the mode or the effective mode differs from the configured
+mode. For a rejected switch, the client logs Bybit's error code and any reason codes and messages
+Bybit returns.
+
+Bybit Demo supports portfolio margin with simulated funds. To switch a Unified Trading Account to
+`PORTFOLIO_MARGIN`, use one-way position mode and clear any hedge-mode orders or positions. Bybit
+requires an account initial margin rate of at most 100% after the switch. Inverse contracts require
+their settlement asset to be enabled as collateral. See
+[Bybit's margin mode requirements](https://www.bybit.com/en/help-center/article/Differences-Between-the-Margin-Modes-Under-the-Unified-Trading-Account).
+
+In `PORTFOLIO_MARGIN`, the client logs a warning and skips configured `futures_leverages` from the
+Rust execution client config. Bybit's [REST position endpoint](https://bybit-exchange.github.io/docs/v5/position)
+returns empty strings for position-level leverage, initial and maintenance margin, and liquidation price.
+Monitor the account maintenance margin rate for liquidation risk.
+
+#### Portfolio margin account state
+
+In portfolio margin mode, Bybit reports margin only at account level. The adapter detects the mode when every
+coin in the wallet data has an empty `totalPositionMM`, whether or not `margin_mode` is set.
+
+- **Margins**: One account-wide USD `MarginBalance` carries `totalInitialMargin` and `totalMaintenanceMargin`
+  without rounding to cents. The adapter omits it when both values are zero.
+- **Balances**: `AccountBalance.locked` comes from Bybit's per-coin `locked` field, the amount reserved for
+  Spot open orders.
+- **Metadata**: `AccountState.info` carries the USD available balance (`total_available_balance`) and the
+  account initial and maintenance margin rates (`account_im_rate`, `account_mm_rate`) as decimal strings.
+- **Freshness**: Unrealized PnL changes alone do not trigger a Bybit wallet update, so margin can lag price
+  moves. Send `query_account` without an `action` to emit a fresh `AccountState` from REST.
+
+In other margin modes, the adapter reports margin per coin, in that coin's currency.
+
+Configure [spot hedging](https://bybit-exchange.github.io/docs/v5/account/set-spot-hedge) on the Bybit account
+in `PORTFOLIO_MARGIN` mode. When enabled, Bybit includes eligible spot holdings in its portfolio risk
+calculation. The adapter reports the resulting account-wide margin totals.
+
+Use Bybit's [account info endpoint](https://bybit-exchange.github.io/docs/v5/account/account-info) to check
+`spotHedgingStatus` and its [wallet balance endpoint](https://bybit-exchange.github.io/docs/v5/account/wallet-balance)
+to check `spotHedgingQty` for each coin.
 
 #### Hedge mode (BothSides)
 
@@ -552,12 +591,12 @@ For non-emulated bracket order lists sent to the Bybit adapter, the entry, take-
 OCO linkage for these legs.
 
 :::warning
-Bybit [rejects reduce-only limit orders when no position exists](https://www.bybit.com/en/help-center/article/Reduce-Only-Order).
-In demo trading, an `ETHUSDT-LINEAR` bracket with a resting limit entry can have its entry and conditional
-reduce-only stop-market SL accepted while the non-conditional reduce-only limit TP is rejected with
-`current position is zero, cannot fix reduce-only order qty`.
-The accepted legs can leave the position without a TP order. With `StrategyConfig.manage_contingent_orders`
-enabled, the TP rejection can also cancel its open SL sibling, leaving no exit orders.
+Bybit requires an open position for non-conditional reduce-only limit orders. It can accept a
+resting bracket entry and its conditional reduce-only stop-market SL while rejecting the limit TP
+with `current position is zero, cannot fix reduce-only order qty`. A later entry fill can leave the
+position without a TP order. With `StrategyConfig.manage_contingent_orders` enabled, the TP rejection
+can also cancel the open SL sibling, leaving neither exit in place. See
+[Bybit's reduce-only order rules](https://www.bybit.com/en/help-center/article/Reduce-Only-Order).
 :::
 
 Wait for confirmed entry fills before submitting separate reduce-only exits, and size them to the filled
@@ -1192,10 +1231,9 @@ WebSocket automatically reconnects. Fast fills with an empty `orderLinkId` are c
 order ID and deferred until the corresponding order update when necessary.
 
 :::warning
-Fast-execution-derived commission is **not authoritative from the venue**. Cached rates can be stale,
-and the formula excludes special fee schedules such as RPI, `extraFees`, product-specific fee caps,
-and rounding rules not verified against the venue. Use the standard `execution` channel or REST
-execution reports when authoritative `execFee` accounting is required.
+Fast-execution commissions are estimates. Cached rates can be stale, and the calculation uses the
+adapter's rounding rules and excludes RPI fee rates, `extraFees`, and product-specific fee caps.
+Use the standard `execution` channel or REST execution reports for venue-reported `execFee` accounting.
 :::
 
 The fast channel delivers only ordinary `Trade` executions. It does not provide other execution types
