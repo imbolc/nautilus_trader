@@ -735,19 +735,49 @@ impl HyperliquidWebSocketClient {
         timeout: Duration,
         expires_after: Option<u64>,
     ) -> Result<HyperliquidExchangeResponse, PostRequestError> {
+        let post_id = self.post_ids.next();
+        let log_error = |e: &PostRequestError| {
+            log::debug!(target: "HyperliquidOrderTiming",
+                websocket_client_id = self.client_id, post_id = post_id,
+                outcome = match e {
+                    PostRequestError::BeforeDispatch(HyperliquidError::Timeout)
+                    | PostRequestError::AfterDispatch(HyperliquidError::Timeout) => "timeout",
+                    PostRequestError::Rejected { .. } => "rejected",
+                    _ => "error",
+                }; "Post failed"
+            );
+        };
+
+        if log::log_enabled!(target: "HyperliquidOrderTiming", log::Level::Debug)
+            && let HyperliquidExchangeAction::Order { orders, .. } = action
+        {
+            for (leg_index, order) in orders.iter().enumerate() {
+                log::debug!(target: "HyperliquidOrderTiming",
+                    websocket_client_id = self.client_id, post_id = post_id, leg_index = leg_index,
+                    cloid = order.cloid.as_ref().map(log::kv::Value::from_display); "Order built"
+                );
+            }
+        }
         let weight = exec_action_weight(action);
         let payload = signer
             .sign_action_exec_request(action, expires_after)
-            .map_err(PostRequestError::BeforeDispatch)?;
+            .map_err(PostRequestError::BeforeDispatch)
+            .inspect_err(log_error)?;
+
+        log::debug!(target: "HyperliquidOrderTiming",
+            websocket_client_id = self.client_id, post_id = post_id; "Order signed"
+        );
         let response = self
-            .send_post_request_result(PostRequest::Action { payload }, timeout)
-            .await?;
+            .send_post_request_result(post_id, PostRequest::Action { payload }, timeout)
+            .await
+            .inspect_err(log_error)?;
 
         match response.response {
             PostResponsePayload::Action { payload } => {
                 let parsed = self
                     .parse_post_action_payload(&payload)
-                    .map_err(PostRequestError::AfterDispatch)?;
+                    .map_err(PostRequestError::AfterDispatch)
+                    .inspect_err(log_error)?;
 
                 self.check_post_action_response(parsed)
             }
@@ -758,6 +788,7 @@ impl HyperliquidWebSocketClient {
                 HyperliquidError::decode(self.post_decode_context(&payload, "unexpected_info")),
             )),
         }
+        .inspect_err(log_error)
     }
 
     /// Submit an order through the Hyperliquid WebSocket post API.
@@ -1305,17 +1336,17 @@ impl HyperliquidWebSocketClient {
         request: PostRequest,
         timeout: Duration,
     ) -> HyperliquidResult<PostResponse> {
-        self.send_post_request_result(request, timeout)
+        self.send_post_request_result(self.post_ids.next(), request, timeout)
             .await
             .map_err(PostRequestError::into_error)
     }
 
     async fn send_post_request_result(
         &self,
+        id: u64,
         request: PostRequest,
         timeout: Duration,
     ) -> Result<PostResponse, PostRequestError> {
-        let id = self.post_ids.next();
         let Some(deadline) = tokio::time::Instant::now().checked_add(timeout) else {
             return Err(PostRequestError::BeforeDispatch(HyperliquidError::Timeout));
         };
@@ -1475,7 +1506,10 @@ impl HyperliquidWebSocketClient {
     /// This writes directly to a shared cache that the handler reads from, avoiding any
     /// race conditions between caching and WebSocket message processing.
     pub fn cache_cloid_mapping(&self, cloid: Ustr, client_order_id: ClientOrderId) {
-        log::debug!("Caching cloid mapping: {cloid} -> {client_order_id}");
+        log::debug!(target: "HyperliquidOrderTiming",
+            websocket_client_id = self.client_id,
+            cloid = cloid.as_str(), client_order_id = client_order_id.as_str(); "Order correlation"
+        );
         self.cloid_cache.lock().insert(cloid, client_order_id);
     }
 
@@ -4015,6 +4049,7 @@ pub(crate) mod tests {
         let started = tokio::time::Instant::now();
         let failure = client
             .send_post_request_result(
+                client.post_ids.next(),
                 PostRequest::Info {
                     payload: serde_json::json!({"type": "meta"}),
                 },

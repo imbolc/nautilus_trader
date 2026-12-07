@@ -462,6 +462,7 @@ impl FeedHandler {
                                     log::debug!("Sending post payload: id={id}");
                                     let result = if let Some(client) = &self.client {
                                         let rate_key = self.rate_limits.message_key();
+                                        let websocket_client_id = self.client_id;
                                         send_post_with_retry(
                                             &self.retry_manager_post,
                                             deadline,
@@ -471,6 +472,11 @@ impl FeedHandler {
                                                 async move {
                                                     let connection_epoch =
                                                         client.connection_epoch();
+
+                                                    log::debug!(target: "HyperliquidOrderTiming",
+                                                        websocket_client_id = websocket_client_id, post_id = id;
+                                                        "WS dispatch"
+                                                    );
                                                     client
                                                         .send_text_on_connection(
                                                             payload,
@@ -478,6 +484,12 @@ impl FeedHandler {
                                                             connection_epoch,
                                                         )
                                                         .await
+                                                        .inspect(|()| {
+                                                            log::debug!(target: "HyperliquidOrderTiming",
+                                                                websocket_client_id = websocket_client_id, post_id = id;
+                                                                "WS written"
+                                                            );
+                                                        })
                                                         .map_err(PostSendError::Transport)
                                                 }
                                             },
@@ -583,6 +595,10 @@ impl FeedHandler {
                             match super::messages::decode_ws_message(&text) {
                                 Ok(msg) => {
                                     if let HyperliquidWsMessage::Post { data } = msg {
+                                        log::debug!(target: "HyperliquidOrderTiming",
+                                            websocket_client_id = self.client_id, post_id = data.id;
+                                            "WS response"
+                                        );
                                         self.post_router.complete(data).await;
                                         continue;
                                     }
@@ -1221,6 +1237,16 @@ impl FeedHandler {
                                 report.client_order_id = Some(real_client_order_id);
                             }
                         }
+
+                        if log::log_enabled!(target: "HyperliquidOrderTiming", log::Level::Debug) {
+                            log::debug!(target: "HyperliquidOrderTiming",
+                                client_order_id = report.client_order_id.as_ref().map(|id| id.as_str()),
+                                venue_order_id = report.venue_order_id.as_str(), order_status = report.order_status.as_ref(),
+                                venue_timestamp_source = "orderUpdates.statusTimestamp",
+                                venue_timestamp_raw = (order_update.status_timestamp != 0).then_some(order_update.status_timestamp);
+                                "Venue order update"
+                            );
+                        }
                         exec_reports.push(ExecutionReport::Order(report));
                     }
                     Err(_) => {
@@ -1274,10 +1300,12 @@ impl FeedHandler {
                                 report.client_order_id = Some(real_client_order_id);
                             }
                         }
-                        log::debug!(
-                            "Parsed fill report: venue_order_id={:?}, trade_id={:?}",
-                            report.venue_order_id,
-                            report.trade_id
+
+                        log::debug!(target: "HyperliquidOrderTiming",
+                            client_order_id = report.client_order_id.as_ref().map(|id| id.as_str()),
+                            venue_order_id = report.venue_order_id.as_str(), trade_id = report.trade_id.as_str(),
+                            venue_timestamp_source = "user_fill.time", venue_timestamp_raw = (fill.time != 0).then_some(fill.time);
+                            "Venue matched"
                         );
                         exec_reports.push(ExecutionReport::Fill(report));
                     }

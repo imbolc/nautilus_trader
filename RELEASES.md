@@ -8,6 +8,7 @@ Released on TBD (UTC).
 - Added indexed `Cache` reads for instrument statuses and position snapshots
 - Added `events_ref` to `OrderAny` and `AccountAny` to read event histories without cloning
 - Added `OrderBook::update_trade` to update an L1 book from a price, size, and timestamp
+- Added live callback drain metrics and included drain time in runner utilization
 - Added Aperiodic aggregate discovery, history, and live data for Binance USD-M, OKX, and Hyperliquid
 - Added Aperiodic all-symbol WebSocket subscriptions in Rust and Python for entitled plans
 - Added Architect AX index price subscriptions
@@ -37,7 +38,9 @@ Released on TBD (UTC).
 ### Security
 
 - Fixed Redis ingress accepting account updates from writers without authority over the target account
+- Fixed Aperiodic history downloads accepting signed URLs for untrusted hosts
 - Fixed Architect AX exposing session tokens in authentication errors and logs
+- Fixed Databento Historical requests following redirects. Use a `historical_base_url` that answers requests directly
 
 ### Fixes
 
@@ -81,6 +84,7 @@ Released on TBD (UTC).
 - Fixed Derive fallback cancels affecting orders on other instruments that share the same label
 - Fixed Hyperliquid order queries inferring fills without fees when a matching fill's fee is outside the `Money` range
 - Fixed Hyperliquid open-order checks inferring fills without recovering available venue trades and fees
+- Fixed Hyperliquid orders outside the product scope delaying periodic reconciliation (#5850), thanks @graceyangfan
 - Fixed Kalshi market data stalls during periodic metadata refresh (#5726), thanks for reporting @wangschien
 - Fixed Kalshi order submissions denied during account recovery (#5811), thanks for reporting @wangschien
 - Fixed Kalshi cold startup accepting cash updated in an earlier second than a fill during startup
@@ -109,12 +113,15 @@ Released on TBD (UTC).
 - Upgraded `blake3` crate to v1.8.9
 - Upgraded `bollard` crate to v0.22.0
 - Upgraded `http` crate to v1.6.0
+- Upgraded `redb` crate to v5.0.1
 - Upgraded `rstest` crate to v0.29.1
+- Upgraded `rustls` crate to v0.23.48
 - Upgraded `sysinfo` crate to v0.40.5
 - Upgraded `toml` crate to v1.2.3
 - Upgraded `plotly` package to v7.2.0
 - Upgraded `polars` package (dev) to v2.2.0
-- Upgraded `ty` package (dev) to v0.0.112
+- Upgraded `ty` package (dev) to v0.0.113
+- Upgraded `uvicorn` package (test) to v0.55.0
 
 ### Documentation Updates
 
@@ -123,6 +130,7 @@ Released on TBD (UTC).
 - Clarified Deribit recovery behavior for multiple non-grouped book channels on one instrument
 - Clarified Deribit order modification and cancellation behavior during speed bumps
 - Updated the Kalshi data tester examples to request definitions for the configured demo markets
+- Documented authenticated SSH forwarding for Databento Live connections
 
 ### Deprecations
 

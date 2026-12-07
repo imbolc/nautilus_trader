@@ -231,11 +231,10 @@ their terminal status, or retain a client that covers Perp. Excluded orders can 
 venue while the narrowed client rejects their cancellation requests and ignores their execution reports.
 
 When reusing a cache with a narrower scope, set `reconciliation_instrument_ids` to match the
-instruments this node manages. This setting only limits reconciliation checks. Excluded orders retain
-their cached status when absent from scoped reports. In either open-order check mode or the fallback
-single-order query path, the execution manager can repeatedly query out-of-scope orders and consume the
-per-cycle query budget. A generic order-report coverage contract is tracked separately in
-[issue #5569](https://github.com/nautechsystems/nautilus_trader/issues/5569).
+instruments this node manages. This setting only limits reconciliation checks. In periodic open-order
+checks, orders absent from bulk reports retain their status when their cached owner excludes the
+instrument. These orders use no missing-order retries or targeted query budget. Coverage for other
+query paths is tracked in [issue #5569](https://github.com/nautechsystems/nautilus_trader/issues/5569).
 
 Use a single execution client configured with all required products for an account. Complementary
 Spot-only and Perp-only clients for the same account do not establish independent reconciliation
@@ -1567,6 +1566,20 @@ If a delayed fill from a prior leg arrives during a new in-flight modify that th
 remains buffered until terminal cleanup. Reconciliation (`request_fill_reports`) recovers it.
 Direct recovery would require tracking retired venue order IDs or draining fills on modify failure.
 :::
+
+## Order submission timing
+
+Use `with_logging(LoggerConfig::from_spec("stdout=Debug;HyperliquidOrderTiming=Debug")?)`
+on the Rust node builder. Records use the logger's nanosecond timestamps and common live clock.
+
+`Order correlation` maps `cloid` to `client_order_id` for each `websocket_client_id`.
+Join `Order built` and batch legs by `cloid`, then subsequent stages by `post_id` on that client.
+`WS dispatch` marks each WebSocket client call. `WS written` marks the handler observing a
+successful local write. `WS response` marks routing the decoded reply. Send retries share the post ID.
+
+Venue updates include `order_status`. Venue and fill records retain `venue_timestamp_source`
+and `venue_timestamp_raw` from `orderUpdates.statusTimestamp` and `user_fill.time` in milliseconds.
+Join existing events by `client_order_id` or `venue_order_id`. Unavailable venue times are empty.
 
 ## Order books
 

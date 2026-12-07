@@ -137,7 +137,7 @@ use nautilus_trading::{
 use tabled::{builder::Builder, settings::Style};
 
 use crate::{
-    dispatch::{drain_callback_batch, drain_callbacks},
+    dispatch::{drain_callback_batch, drain_callbacks, drain_callbacks_observed},
     execution::{
         client::LiveExecutionClient,
         manager::{ExecutionManager, ExecutionManagerConfig},
@@ -1548,7 +1548,7 @@ impl LiveNode {
         let mut skip_data = false;
 
         let dispatch_result = loop {
-            let callbacks_pending = match drain_callbacks().await {
+            let callbacks_pending = match drain_runner_callbacks(&metrics, metrics_start).await {
                 Ok(pending) => pending,
                 Err(e) => {
                     if self.state() == NodeState::Running {
@@ -3194,6 +3194,23 @@ impl Drop for ProcessOwner {
     }
 }
 
+async fn drain_runner_callbacks(
+    metrics: &RunnerMetrics,
+    metrics_start: dst::time::Instant,
+) -> Result<bool, actor::CallbackDispatchError> {
+    drain_callbacks_observed(|| {
+        let drain_start = dst::time::Instant::now();
+        move || {
+            let drain_end = dst::time::Instant::now();
+            metrics.record_callback_drain(
+                drain_end.duration_since(drain_start),
+                drain_end.duration_since(metrics_start),
+            );
+        }
+    })
+    .await
+}
+
 fn record_runner_dispatch(
     metrics: &RunnerMetrics,
     channel: SystemChannel,
@@ -3982,6 +3999,10 @@ mod tests {
 
     #[async_trait::async_trait(?Send)]
     impl ExecutionClient for OrderReportClient {
+        fn supports_order_status_query(&self, instrument_id: InstrumentId) -> bool {
+            instrument_id == self.report.instrument_id
+        }
+
         fn is_connected(&self) -> bool {
             true
         }
@@ -4039,8 +4060,13 @@ mod tests {
 
         async fn generate_order_status_report(
             &self,
-            _command: &GenerateOrderStatusReport,
+            command: &GenerateOrderStatusReport,
         ) -> anyhow::Result<Option<OrderStatusReport>> {
+            if command.instrument_id != Some(self.report.instrument_id) {
+                self.queries.borrow_mut().push("excluded targeted");
+                anyhow::bail!("Instrument outside execution product scope");
+            }
+
             self.queries.borrow_mut().push("targeted");
             Ok(Some(self.report.clone()))
         }
@@ -9750,6 +9776,7 @@ mod tests {
         let (mut node, _, _) = startup_socket_node("BATCH-001");
         let handle = node.handle();
         let trace = Rc::new(RefCell::new(Vec::new()));
+        let drain_counts = Rc::new(RefCell::new(Vec::new()));
         register_actor(TurnActor);
 
         let driver = async {
@@ -9758,22 +9785,41 @@ mod tests {
             }
 
             let queued = trace.clone();
+            let before_counts = drain_counts.clone();
+            let before_handle = handle.clone();
 
             let publish = TimeEventCallback::RustLocal(Rc::new(move |_| {
+                before_counts
+                    .borrow_mut()
+                    .push(before_handle.metrics_snapshot().callback_drains);
+
                 for ordinal in 0..1025 {
                     queue_turn_callback(&queued, move || ordinal.to_string());
                 }
             }));
 
             let observed = trace.clone();
-            let stop = TimeEventCallback::RustLocal(Rc::new(move |_| {
+            let between_counts = drain_counts.clone();
+            let between_handle = handle.clone();
+
+            let timer = TimeEventCallback::RustLocal(Rc::new(move |_| {
                 observed.borrow_mut().push("timer".to_string());
+                between_counts
+                    .borrow_mut()
+                    .push(between_handle.metrics_snapshot().callback_drains);
+            }));
+
+            let after_counts = drain_counts.clone();
+            let stop = TimeEventCallback::RustLocal(Rc::new(move |_| {
+                after_counts
+                    .borrow_mut()
+                    .push(handle.metrics_snapshot().callback_drains);
                 handle.stop();
             }));
 
             let sender = nautilus_common::runner::get_time_event_sender();
 
-            for callback in [publish, stop] {
+            for callback in [publish, timer, stop] {
                 let event = TimeEvent::new("ready".into(), UUID4::new(), 0.into(), 0.into());
                 sender.send(TimeEventMessage::new(event, callback));
             }
@@ -9784,7 +9830,55 @@ mod tests {
         let mut expected: Vec<_> = (0..1025).map(|ordinal| ordinal.to_string()).collect();
         expected.insert(1024, "timer".to_string());
         assert_eq!(*trace.borrow(), expected);
+        let counts = drain_counts.borrow();
+        let baseline = counts[0];
+        assert_eq!(*counts, [baseline, baseline + 1, baseline + 2]);
         node.dispose();
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test(start_paused = true)]
+    async fn test_runner_callback_drain_metrics_exclude_scheduler_yield() {
+        use futures_util::FutureExt;
+
+        let _delivery = QueuedCallbackScope::enter();
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let metrics = RunnerMetrics::default();
+        register_actor(TurnActor);
+
+        for ordinal in 0..1025 {
+            queue_turn_callback(&trace, move || {
+                let work_ns = match ordinal {
+                    0 => 19,
+                    1023 => 23,
+                    _ => 0,
+                };
+
+                if work_ns != 0 {
+                    // The first poll advances the clock before Tokio yields
+                    let _ = tokio::time::advance(Duration::from_nanos(work_ns)).now_or_never();
+                }
+
+                ordinal.to_string()
+            });
+        }
+
+        let metrics_start = dst::time::Instant::now();
+        let mut drain = std::pin::pin!(drain_runner_callbacks(&metrics, metrics_start));
+        let first_poll = futures_util::poll!(drain.as_mut());
+        let suspended = metrics.snapshot();
+        advance_clock(Duration::from_millis(1)).await;
+        let result = drain.await;
+        let resumed = metrics.snapshot();
+        actor::clear_callbacks().unwrap();
+
+        assert_eq!(first_poll, std::task::Poll::Pending);
+        assert_eq!(
+            (suspended.callback_drains, suspended.callback_drain_busy_ns),
+            (1, 42)
+        );
+        assert_eq!(result, Ok(true));
+        assert_eq!(resumed, suspended);
     }
 
     #[rstest]
@@ -13372,7 +13466,7 @@ mod tests {
         use futures_util::FutureExt;
         use nautilus_common::clients::ExecutionReportTask;
 
-        use super::*;
+        use super::{reconciliation::OrderReportResult, *};
         use crate::config::LiveExecutionEngineConfig;
 
         #[cfg(not(madsim))]
@@ -14018,6 +14112,160 @@ mod tests {
                 expected
             );
             node.dispose();
+        }
+
+        #[rstest]
+        #[case::bulk_missing(false, OrderStatus::Accepted)]
+        #[case::sibling_report(true, OrderStatus::Canceled)]
+        #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+        #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+        async fn test_periodic_order_queries_respect_cached_owner_scope(
+            #[case] sibling_reports: bool,
+            #[case] excluded_status: OrderStatus,
+            #[values(false, true)] open_only: bool,
+        ) {
+            let config = LiveNodeConfig {
+                exec_engine: LiveExecutionEngineConfig {
+                    open_check_open_only: open_only,
+                    open_check_lookback_mins: None,
+                    open_check_threshold_ms: 0,
+                    open_check_missing_retries: 2,
+                    max_single_order_queries_per_cycle: 1,
+                    single_order_query_delay_ms: 0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+
+            let mut node = LiveNode::build("ScopedOrderQuery".to_string(), Some(config)).unwrap();
+            let account_id = AccountId::from("TEST-001");
+            let owner = ClientId::from("BINANCE");
+            let spot = InstrumentAny::CurrencyPair(currency_pair_btcusdt());
+            let perp = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+            let excluded = ClientOrderId::from("O-A-PERP");
+            let covered = ClientOrderId::from("O-B-SPOT");
+            let spot_venue_id = VenueOrderId::from("V-SPOT");
+            let perp_venue_id = VenueOrderId::from("V-PERP");
+            let queries = Rc::new(RefCell::new(Vec::new()));
+            let sibling_queries = Rc::new(RefCell::new(Vec::new()));
+            let report = OrderStatusReport::new(
+                account_id,
+                spot.id(),
+                Some(covered),
+                spot_venue_id,
+                Some(OrderSide::Buy),
+                OrderType::Limit,
+                TimeInForce::Gtc,
+                OrderStatus::Canceled,
+                Quantity::from("10.0"),
+                Quantity::zero(6),
+                UnixNanos::from(11),
+                UnixNanos::from(22),
+                UnixNanos::from(33),
+                None,
+            )
+            .with_price(Price::from("100.0"));
+
+            let sibling_report = OrderStatusReport {
+                instrument_id: perp.id(),
+                client_order_id: Some(excluded),
+                venue_order_id: perp_venue_id,
+                ..report.clone()
+            };
+
+            for (client_id, report, queries) in [
+                (owner, report, queries.clone()),
+                (
+                    ClientId::from("BINANCE-PERP"),
+                    sibling_report,
+                    sibling_queries.clone(),
+                ),
+            ] {
+                let client = LiveExecutionClient::new(Box::new(OrderReportClient {
+                    client_id,
+                    targeted: client_id == owner || !sibling_reports,
+                    queries,
+                    report,
+                }));
+
+                node.kernel
+                    .exec_engine
+                    .borrow_mut()
+                    .register_client(Box::new(client.clone()))
+                    .unwrap();
+                node.exec_clients.push(client);
+            }
+
+            node.process_exec_event(stub_account_event());
+
+            for (instrument, order_id, venue_order_id) in [
+                (perp, excluded, perp_venue_id),
+                (spot, covered, spot_venue_id),
+            ] {
+                let instrument_id = instrument.id();
+                node.kernel
+                    .cache
+                    .borrow_mut()
+                    .add_instrument(instrument)
+                    .unwrap();
+                insert_accepted_limit_order_in_node(
+                    &node,
+                    account_id,
+                    owner,
+                    instrument_id,
+                    order_id,
+                    venue_order_id,
+                );
+            }
+
+            let mut requests_by_cycle = Vec::new();
+            let mut spot_status_by_cycle = Vec::new();
+
+            for _ in 0..4 {
+                let (future, _) = start_bulk_report_check(&mut node);
+
+                let ReportTaskOutcome::Completed(collection) = future.await else {
+                    panic!("bulk collection timed out");
+                };
+
+                let bulk = Box::new(collection.finish());
+
+                if let Some(OrderReportTask::Targeted(mut task)) =
+                    node.apply_order_report_result(OrderReportResult::Open(bulk), false)
+                {
+                    let outcome = task.future.as_mut().await;
+                    assert!(matches!(outcome, ReportTaskOutcome::Completed(())));
+                    let result = task.complete(&outcome, node.config.timeout_reconciliation);
+                    assert!(node.apply_order_report_result(result, false).is_none());
+                }
+
+                let cache = node.kernel.cache.borrow();
+                assert_eq!(node.exec_manager.recon_check_retry_count(&excluded), 0);
+                assert_eq!(cache.order(&excluded).unwrap().status(), excluded_status);
+                assert_eq!(cache.client_id(&excluded), Some(&owner));
+                requests_by_cycle.push(std::mem::take(&mut *queries.borrow_mut()));
+                spot_status_by_cycle.push(cache.order(&covered).unwrap().status());
+            }
+
+            assert_eq!(
+                requests_by_cycle,
+                [
+                    vec!["bulk"],
+                    vec!["bulk", "targeted"],
+                    vec!["bulk"],
+                    vec!["bulk"]
+                ]
+            );
+            assert_eq!(*sibling_queries.borrow(), ["bulk"; 4]);
+            assert_eq!(
+                spot_status_by_cycle,
+                [
+                    OrderStatus::Accepted,
+                    OrderStatus::Canceled,
+                    OrderStatus::Canceled,
+                    OrderStatus::Canceled,
+                ],
+            );
         }
 
         fn start_bulk_report_check(
