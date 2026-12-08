@@ -20,7 +20,7 @@
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     path::PathBuf,
     rc::Rc,
@@ -51,8 +51,9 @@ use nautilus_common::{
         ExecutionEvent, ExecutionReport, SystemEvent,
         execution::{
             BatchCancelOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
-            GenerateOrderStatusReport, GenerateOrderStatusReports, GeneratePositionStatusReports,
-            ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList, TradingCommand,
+            GenerateFillReportsBuilder, GenerateOrderStatusReport, GenerateOrderStatusReports,
+            GeneratePositionStatusReports, ModifyOrder, QueryAccount, QueryOrder, SubmitOrder,
+            SubmitOrderList, TradingCommand,
         },
         system::SocketState,
     },
@@ -72,6 +73,7 @@ use nautilus_hyperliquid::{
     http::{
         error::Error,
         models::{Cloid, HyperliquidFill},
+        parse::{create_instrument_from_def, parse_outcome_instruments},
     },
 };
 use nautilus_live::{
@@ -88,16 +90,17 @@ use nautilus_model::{
     },
     events::{
         AccountState, OrderAccepted, OrderEventAny, OrderEventType, OrderFilled, OrderInitialized,
-        OrderPendingCancel, OrderSubmitted, OrderUpdated,
+        OrderPendingCancel, OrderSubmitted, OrderUpdated, order::spec::OrderFilledSpec,
     },
     identifiers::{
-        AccountId, ClientOrderId, InstrumentId, OrderListId, StrategyId, Symbol, TradeId, TraderId,
-        VenueOrderId,
+        AccountId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId, Symbol,
+        TradeId, TraderId, VenueOrderId,
     },
-    instruments::{CryptoPerpetual, CurrencyPair, InstrumentAny},
+    instruments::{CryptoPerpetual, CurrencyPair, Instrument, InstrumentAny},
     orders::{
         LimitOrder, MarketOrder, Order, OrderAny, OrderList, OrderTestBuilder, StopMarketOrder,
     },
+    position::Position,
     reports::{FillReport, OrderStatusReport},
     types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
 };
@@ -13758,6 +13761,88 @@ async fn test_generate_mass_status_marks_unusable_historical_row_incomplete() {
     assert_eq!(mass.lookback_start(), None);
 
     client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::external_only(&[("EXTERNAL", "5", "0.4")], "5")]
+#[case::strategy_only(&[("Strategy-001", "2", "0.6")], "2")]
+#[case::mixed(&[("EXTERNAL", "5", "0.4"), ("Strategy-001", "2", "0.6")], "7")]
+#[tokio::test]
+async fn test_settlement_fill_closes_all_owners(
+    #[case] holdings: &[(&str, &str, &str)],
+    #[case] settlement_qty: &str,
+) {
+    let meta = serde_json::from_value(load_json("http_outcome_meta.json")).unwrap();
+    let defs = parse_outcome_instruments(&meta).unwrap();
+    let instrument = create_instrument_from_def(&defs[0], UnixNanos::default()).unwrap();
+    let id = instrument.id();
+    let account_id = AccountId::from("HYPERLIQUID-001");
+    let mut settlement = user_fill("#10", 900_001);
+    settlement["dir"] = json!("Settlement");
+    settlement["side"] = json!("A");
+    settlement["sz"] = json!(settlement_qty);
+    settlement["startPosition"] = json!(settlement_qty);
+    settlement["px"] = json!("1");
+    settlement["fee"] = json!("0");
+    settlement["time"] = json!(instrument.expiration_ns().unwrap().as_u64() / 1_000_000 + 1);
+    let state = TestServerState::default();
+    *state.user_fills_response.lock().await = Some(json!([settlement]));
+    let addr = start_mock_server(state).await;
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, account_id);
+    cache
+        .borrow_mut()
+        .add_instrument(instrument.clone())
+        .unwrap();
+    client.on_instrument(instrument.clone());
+
+    for &(owner, quantity, price) in holdings {
+        let fill = OrderFilledSpec::builder()
+            .strategy_id(StrategyId::from(owner))
+            .instrument_id(id)
+            .account_id(account_id)
+            .client_order_id(ClientOrderId::from(owner))
+            .trade_id(TradeId::from(owner))
+            .position_id(PositionId::new(format!("{id}-{owner}")))
+            .last_qty(Quantity::from(quantity))
+            .last_px(Price::from(price))
+            .currency(instrument.quote_currency())
+            .build();
+        let position = Position::new(&instrument, fill);
+        cache
+            .borrow_mut()
+            .add_position_without_order(&position, OmsType::Netting)
+            .unwrap();
+    }
+
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let mut engine = ExecutionEngine::new(clock, cache.clone(), None);
+    engine
+        .register_external_order_claims(StrategyId::from("Strategy-001"), &HashSet::from([id]))
+        .unwrap();
+
+    let command = GenerateFillReportsBuilder::default()
+        .ts_init(UnixNanos::default())
+        .instrument_id(Some(id))
+        .build()
+        .unwrap();
+    let reports = client.generate_fill_reports(command).await.unwrap();
+
+    for report in reports {
+        engine.reconcile_fill_report(&report);
+    }
+
+    let positions: Vec<_> = cache
+        .borrow()
+        .positions_open(None, Some(&id), None, Some(&account_id), None)
+        .into_iter()
+        .map(|position| (position.strategy_id, position.side, position.quantity))
+        .collect();
+
+    assert!(
+        positions.is_empty(),
+        "Settlement must close every owner without creating a short: {positions:?}",
+    );
 }
 
 #[rstest]
