@@ -832,6 +832,75 @@ fn test_instrument_close_settles_open_binary_positions(
 }
 
 #[rstest]
+#[case::external_only(&[("EXTERNAL", "5.00", "0.400")], "5.00")]
+#[case::strategy_only(&[("Strategy-001", "2.00", "0.600")], "2.00")]
+#[case::mixed(
+    &[("EXTERNAL", "5.00", "0.400"), ("Strategy-001", "2.00", "0.600")],
+    "7.00",
+)]
+fn test_reconcile_settlement_fill_closes_all_owners(
+    #[case] holdings: &[(&str, &str, &str)],
+    #[case] settlement_qty: &str,
+) {
+    let (engine, instrument) = binary_settlement_engine(false);
+
+    for &(strategy_id, quantity, price) in holdings {
+        fill_binary_order(
+            &engine,
+            &instrument,
+            strategy_id,
+            strategy_id,
+            OrderSide::Buy,
+            quantity,
+            price,
+            100,
+        );
+    }
+
+    engine
+        .borrow_mut()
+        .register_external_order_claims(
+            StrategyId::from("Strategy-001"),
+            &HashSet::from([instrument.id()]),
+        )
+        .unwrap();
+
+    // Hyperliquid sends one settlement fill for the account, without a strategy owner
+    let report = FillReport::new(
+        AccountId::test_default(),
+        instrument.id(),
+        VenueOrderId::from("SETTLEMENT"),
+        TradeId::from("T-SETTLEMENT"),
+        OrderSide::Sell,
+        Quantity::from(settlement_qty),
+        Price::from("1.000"),
+        Money::zero(instrument.quote_currency()),
+        LiquiditySide::Taker,
+        None,
+        None,
+        UnixNanos::from(300),
+        UnixNanos::from(301),
+        None,
+    );
+    engine.borrow_mut().reconcile_fill_report(&report);
+
+    let positions: Vec<_> = holdings
+        .iter()
+        .map(|(strategy_id, ..)| {
+            let position = netting_position(&engine, &instrument, strategy_id).unwrap();
+            (position.strategy_id, position.side, position.quantity)
+        })
+        .collect();
+
+    assert!(
+        positions
+            .iter()
+            .all(|(_, side, quantity)| *side == PositionSide::Flat && quantity.is_zero()),
+        "Settlement must close every owner without creating a short: {positions:?}",
+    );
+}
+
+#[rstest]
 fn test_instrument_close_repeats_keep_first_settlement() {
     let (engine, instrument) = binary_settlement_engine(true);
     fill_binary_order(
