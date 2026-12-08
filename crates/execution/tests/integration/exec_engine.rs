@@ -884,18 +884,22 @@ fn test_reconcile_settlement_fill_closes_all_owners(
     );
     engine.borrow_mut().reconcile_fill_report(&report);
 
-    let positions: Vec<_> = holdings
-        .iter()
-        .map(|(strategy_id, ..)| {
-            let position = netting_position(&engine, &instrument, strategy_id).unwrap();
-            (position.strategy_id, position.side, position.quantity)
-        })
+    let engine = engine.borrow();
+    let cache = engine.cache().borrow();
+    let positions: Vec<_> = cache
+        .positions_open(
+            None,
+            Some(&instrument.id()),
+            None,
+            Some(&report.account_id),
+            None,
+        )
+        .into_iter()
+        .map(|position| (position.strategy_id, position.side, position.quantity))
         .collect();
 
     assert!(
-        positions
-            .iter()
-            .all(|(_, side, quantity)| *side == PositionSide::Flat && quantity.is_zero()),
+        positions.is_empty(),
         "Settlement must close every owner without creating a short: {positions:?}",
     );
 }
