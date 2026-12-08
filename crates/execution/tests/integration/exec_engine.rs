@@ -866,22 +866,16 @@ fn test_reconcile_settlement_fill_closes_all_owners(
         .unwrap();
 
     // Hyperliquid sends one settlement fill for the account, without a strategy owner
-    let report = FillReport::new(
-        AccountId::test_default(),
+    let mut report = create_fill_report(
         instrument.id(),
+        None,
         VenueOrderId::from("SETTLEMENT"),
         TradeId::from("T-SETTLEMENT"),
-        OrderSide::Sell,
         Quantity::from(settlement_qty),
         Price::from("1.000"),
-        Money::zero(instrument.quote_currency()),
-        LiquiditySide::Taker,
-        None,
-        None,
-        UnixNanos::from(300),
-        UnixNanos::from(301),
-        None,
     );
+    report.order_side = OrderSide::Sell;
+    report.commission = Money::zero(instrument.quote_currency());
     engine.borrow_mut().reconcile_fill_report(&report);
 
     let engine = engine.borrow();
