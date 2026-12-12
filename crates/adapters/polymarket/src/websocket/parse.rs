@@ -712,11 +712,11 @@ mod tests {
     #[rstest]
     fn test_book_snapshot_hash_allows_missing_hash() {
         let snap: PolymarketBookSnapshot = load("ws_book_snapshot_missing_hash.json");
+        let mut empty: PolymarketBookSnapshot = load("ws_book_snapshot_v2_captured.json");
+        empty.hash = Some(String::new());
 
         assert!(!verify_book_snapshot_hash(&snap, None, None).unwrap());
-        let mut snap: PolymarketBookSnapshot = load("ws_book_snapshot_v2_captured.json");
-        snap.hash = Some(String::new());
-        assert!(!verify_book_snapshot_hash(&snap, None, None).unwrap());
+        assert!(!verify_book_snapshot_hash(&empty, None, None).unwrap());
     }
 
     #[rstest]
