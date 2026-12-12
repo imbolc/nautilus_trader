@@ -2523,7 +2523,7 @@ the current tick-relative venue bound and its size is zero.
 
 #### Book snapshot validation
 
-When a `book` snapshot includes a hash and its full preimage, the adapter reproduces it from the
+When a `book` snapshot has a non-empty hash and full preimage, the adapter reproduces it from the
 exact wire values and level order. It logs and rejects a mismatch before the snapshot can:
 
 - Install the snapshot levels as a new baseline.
