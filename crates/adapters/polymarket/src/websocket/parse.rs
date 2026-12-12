@@ -72,7 +72,7 @@ pub(crate) fn verify_book_snapshot_hash(
     min_order_size: Option<&str>,
     neg_risk: Option<bool>,
 ) -> anyhow::Result<bool> {
-    let Some(expected) = snap.hash.as_deref() else {
+    let Some(expected) = snap.hash.as_deref().filter(|hash| !hash.is_empty()) else {
         return Ok(false);
     };
 
@@ -713,6 +713,10 @@ mod tests {
     fn test_book_snapshot_hash_allows_missing_hash() {
         let snap: PolymarketBookSnapshot = load("ws_book_snapshot_missing_hash.json");
 
+        assert!(!verify_book_snapshot_hash(&snap, None, None).unwrap());
+
+        let mut snap: PolymarketBookSnapshot = load("ws_book_snapshot_v2_captured.json");
+        snap.hash = Some(String::new());
         assert!(!verify_book_snapshot_hash(&snap, None, None).unwrap());
     }
 
